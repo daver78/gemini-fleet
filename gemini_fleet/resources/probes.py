@@ -31,10 +31,11 @@ from ..config import (
     atomic_write_json,
     list_profile_dirs,
     pi_bin,
+    pid_alive,
     profile_sort_key,
     read_json,
 )
-from .colab import colab_reaper_status
+from .colab import colab_reaper_status, load_colab_activity
 from .profiles import (
     agy_env,
     colab_base_cmd,
@@ -381,6 +382,7 @@ def _build_worker_boxes(
         })
 
     compute_workers: list[dict[str, Any]] = []
+    colab_activity = load_colab_activity()
     colab_by = {c["profile"]: c for c in colab_res}
     for prof in expected_profiles:
         c = colab_by.get(prof)
@@ -402,11 +404,23 @@ def _build_worker_boxes(
                 sname = sm["name"]
                 wid = f"colab:{prof}:{sname}"
                 act = resolve_live_worker_entry(wid, reg_workers, live_procs, now_ts)
+                act_rec = colab_activity.get(f"{prof}:{sname}") or {}
+                act_pid = act_rec.get("pid")
+                act_busy_live = (
+                    bool(act_rec.get("busy"))
+                    and pid_alive(act_pid if isinstance(act_pid, int) else None)
+                    and ((not act_rec.get("detached")) or (now_ts - float(act_rec.get("lastActiveTs") or 0)) <= 120)
+                )
+                act_working_live = (
+                    bool(act and act.get("kind") == "WORKING")
+                    and ((not (act or {}).get("detached")) or (now_ts - float((act or {}).get("updatedTs") or 0)) <= 120)
+                )
                 accel = sm.get("accelerator") or "NONE"
                 shape = "8-core · 50 GB" + (f" · {accel}" if accel != "NONE" else " high-mem")
                 # Trust ONLY live OS process / active PID (never stale sessions.json running=true).
-                if act and act.get("kind") == "WORKING":
-                    kind, sline = "WORKING", act.get("statusLine") or f"Executing on {sname}…"
+                if act_working_live or act_busy_live:
+                    kind = "WORKING"
+                    sline = (act or {}).get("statusLine") or act_rec.get("statusLine") or f"Executing on {sname}…"
                 elif act and act.get("kind") == "ERROR":
                     kind, sline = "ERROR", act.get("statusLine") or f"Error on {sname} — auto-reaping <=60s"
                 else:
@@ -418,7 +432,7 @@ def _build_worker_boxes(
                     "session": sname, "name": sname, "project": (act or {}).get("project") if kind == "WORKING" else None,
                     "kind": kind, "statusLine": sline, "shape": shape, "balanceUnits": bal, "usageRatePerHr": rate,
                     "meta": f"{prof} · {bal_str} · {rate:.2f} CU/hr · {c.get('activeVms') or len(sessions)}/{c.get('maxHmVms') or 5} VMs",
-                    "updatedTs": int((act or {}).get("updatedTs") or now_ts),
+                    "updatedTs": int((act or {}).get("updatedTs") or act_rec.get("lastActiveTs") or now_ts),
                 })
         else:
             compute_workers.append({

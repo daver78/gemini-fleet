@@ -119,6 +119,62 @@ class ResourcesAndColabTests(unittest.TestCase):
         self.assertEqual(step6["missingProfiles"], ["gemini0", "gemini1"])
         self.assertTrue(any("set-quota-project" in a for a in step6["actions"]))
 
+    def test_colab_panel_refresh_passes_refresh_flag_and_tracks_detached_working(self) -> None:
+        from gemini_fleet.resources import probes as probes_mod
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw: object) -> mock.Mock:
+            calls.append(cmd)
+            m = mock.Mock()
+            m.returncode = 0
+            return m
+
+        with (
+            mock.patch.object(colab_mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(colab_mod, "PANEL_REFRESH_STAMP_FILE", pathlib.Path(tempfile.gettempdir()) / "test_panel_refresh.ts"),
+        ):
+            colab_mod._refresh_panel_resources(async_bg=False)
+        self.assertTrue(calls and "--refresh" in calls[0] and "sync-resources" in calls[0])
+
+        now_ts = int(colab_mod.time.time())
+        fake_colab = [{
+            "profile": "gemini1",
+            "hasAdc": True,
+            "balanceUnits": 2400.0,
+            "usageRatePerHr": 0.26,
+            "activeVms": 1,
+            "maxHmVms": 5,
+            "sessions": [{"name": "zed_seal_opt3_gemini1_1", "accelerator": "NONE", "running": False}],
+        }]
+        fake_act = {
+            "gemini1:zed_seal_opt3_gemini1_1": {
+                "profile": "gemini1",
+                "session": "zed_seal_opt3_gemini1_1",
+                "busy": True,
+                "detached": True,
+                "pid": os.getpid(),
+                "lastActiveTs": now_ts,
+                "statusLine": "Detached job active (RUNNING:764)",
+            }
+        }
+        with (
+            mock.patch.object(probes_mod, "load_active_workers", return_value={}),
+            mock.patch.object(probes_mod, "scan_live_cli_processes", return_value={}),
+            mock.patch.object(probes_mod, "load_colab_activity", return_value=fake_act),
+        ):
+            _, compute = probes_mod._build_worker_boxes(
+                expected_profiles=["gemini1"],
+                env_api_slots=[],
+                pi_res=[],
+                agy_res=[],
+                colab_res=fake_colab,
+                now_ts=now_ts,
+            )
+        self.assertEqual(len(compute), 1)
+        self.assertEqual(compute[0]["kind"], "WORKING")
+        self.assertIn("RUNNING:764", compute[0]["statusLine"])
+
 
 if __name__ == "__main__":
     unittest.main()

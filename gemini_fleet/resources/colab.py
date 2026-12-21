@@ -65,19 +65,38 @@ def load_colab_activity() -> dict[str, dict[str, Any]]:
     return data if isinstance(data, dict) else {}
 
 
-def touch_colab_activity(profile: str, session: str, *, busy: bool, pid: int | None = None) -> None:
+COLAB_PANEL_FP_FILE = STATE_DIR / "colab_panel_fp.json"
+PANEL_REFRESH_STAMP_FILE = STATE_DIR / "panel_resources_refresh.ts"
+DETACHED_RUNNING_RE = re.compile(r"^(?:PID=\d+|RUNNING:)")
+
+
+def touch_colab_activity(
+    profile: str,
+    session: str,
+    *,
+    busy: bool,
+    pid: int | None = None,
+    detached: bool = False,
+    status_line: str | None = None,
+) -> None:
     now_ts = int(time.time())
     data = load_colab_activity()
     key = f"{profile}:{session}"
     cur = data.get(key) if isinstance(data.get(key), dict) else {}
-    data[key] = {
+    rec: dict[str, Any] = {
         "profile": profile,
         "session": session,
         "busy": busy,
         "pid": pid if busy else None,
+        "detached": bool(detached) if busy else False,
         "createdTs": int(cur.get("createdTs") or now_ts),
         "lastActiveTs": now_ts,
     }
+    if status_line:
+        rec["statusLine"] = status_line[:120]
+    elif busy and cur.get("statusLine"):
+        rec["statusLine"] = cur["statusLine"]
+    data[key] = rec
     atomic_write_json(COLAB_ACTIVITY_FILE, data, sort_keys=True)
 
 
@@ -212,16 +231,45 @@ def colab_list_sessions(profile_dir: Path | None) -> list[str]:
     return out
 
 
-def _refresh_panel_resources() -> None:
+def _refresh_panel_resources(*, async_bg: bool = False, min_interval_s: float = 4.0) -> None:
     panel_py = REPO_ROOT / "gemini_panel.py"
-    if panel_py.is_file():
-        subprocess.run(
-            [sys.executable, str(panel_py), "sync-resources"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=25,
-        )
+    if not panel_py.is_file():
+        return
+    now_ts = time.time()
+    if async_bg and min_interval_s > 0:
+        try:
+            if PANEL_REFRESH_STAMP_FILE.is_file():
+                prev = float(PANEL_REFRESH_STAMP_FILE.read_text().strip() or "0")
+                if (now_ts - prev) < min_interval_s:
+                    return
+            PANEL_REFRESH_STAMP_FILE.parent.mkdir(parents=True, exist_ok=True)
+            PANEL_REFRESH_STAMP_FILE.write_text(f"{now_ts:.3f}\n")
+        except Exception:
+            pass
+        try:
+            subprocess.Popen(
+                [sys.executable, str(panel_py), "sync-resources", "--refresh"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            pass
+        return
+    try:
+        PANEL_REFRESH_STAMP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PANEL_REFRESH_STAMP_FILE.write_text(f"{now_ts:.3f}\n")
+    except Exception:
+        pass
+    subprocess.run(
+        [sys.executable, str(panel_py), "sync-resources", "--refresh"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=35,
+    )
 
 
 def reap_idle_colab_vms(
@@ -235,6 +283,7 @@ def reap_idle_colab_vms(
 ) -> list[dict[str, Any]]:
     """Stop every non-busy Colab VM (ALL shapes, zero standby) idle ``>= idle_secs``."""
     stopped_now: list[dict[str, Any]] = []
+    live_fp: list[list[Any]] = []
     now_dt = datetime.now()
     now_ts = time.time()
     wstates = load_active_workers()
@@ -269,12 +318,27 @@ def reap_idle_colab_vms(
             wpid = wcur.get("pid")
             act_rec = activity.get(f"{prof_name}:{sname}") or {}
             act_pid = act_rec.get("pid")
+            detached_fresh = (
+                (not act_rec.get("detached"))
+                or (
+                    isinstance(act_rec.get("lastActiveTs"), (int, float))
+                    and (now_ts - float(act_rec["lastActiveTs"])) < max(idle_secs, 90)
+                )
+            )
+            wcur_fresh = (
+                (not wcur.get("detached"))
+                or (
+                    isinstance(wcur.get("updatedTs"), (int, float))
+                    and (now_ts - float(wcur["updatedTs"])) < max(idle_secs, 90)
+                )
+            )
             actively_busy = (
                 (wid in live_procs)
-                or (wcur.get("kind") == "WORKING" and pid_alive(wpid if isinstance(wpid, int) else None))
-                or (bool(act_rec.get("busy")) and pid_alive(act_pid if isinstance(act_pid, int) else None))
+                or (wcur.get("kind") == "WORKING" and wcur_fresh and pid_alive(wpid if isinstance(wpid, int) else None))
+                or (bool(act_rec.get("busy")) and detached_fresh and pid_alive(act_pid if isinstance(act_pid, int) else None))
             )
             if not force_stop and actively_busy:
+                live_fp.append([prof_name, sname, True])
                 continue
             if idle_secs > 0 and not force_stop:
                 age_candidates: list[float] = []
@@ -294,8 +358,10 @@ def reap_idle_colab_vms(
                         pass
                 if not age_candidates:
                     touch_colab_activity(prof_name, sname, busy=False)
+                    live_fp.append([prof_name, sname, False])
                     continue
                 if min(age_candidates) < idle_secs:
+                    live_fp.append([prof_name, sname, False])
                     continue
 
             r = subprocess.run(
@@ -313,8 +379,15 @@ def reap_idle_colab_vms(
                 "idleSecsThreshold": idle_secs,
             })
 
-    if stopped_now and push_panel:
-        _refresh_panel_resources()
+    if push_panel:
+        live_fp.sort()
+        prev_meta = read_json(COLAB_PANEL_FP_FILE, {})
+        prev_fp = prev_meta.get("fp") if isinstance(prev_meta, dict) else None
+        prev_ts = float(prev_meta.get("ts") or 0) if isinstance(prev_meta, dict) else 0.0
+        need_push = bool(stopped_now) or (live_fp != prev_fp) or (bool(live_fp) and (now_ts - prev_ts) >= 20.0)
+        if need_push:
+            atomic_write_json(COLAB_PANEL_FP_FILE, {"fp": live_fp, "ts": now_ts}, sort_keys=True)
+            _refresh_panel_resources()
     return stopped_now
 
 
@@ -394,6 +467,8 @@ def cmd_colab(args: argparse.Namespace) -> int:
                     refused.add(p.name)
             if not progressed:
                 break
+        if created:
+            _refresh_panel_resources(async_bg=True)
         print(json.dumps({"requested": target, "created": created, "fullProfiles": sorted(refused), "reaper": reaper_info}, indent=2))
         return 0 if created else 1
 
@@ -436,7 +511,7 @@ def cmd_colab(args: argparse.Namespace) -> int:
         hdrs = re.findall(r'echo\s+"===\s*([^"]+?)\s*==="', script_body)
         sline = " · ".join(hdrs[:3])[:110] if hdrs else (Path(args.script).name if args.script else script_body.strip().splitlines()[0][:100])
         t0 = time.time()
-        touch_colab_activity(args.profile, args.session, busy=True, pid=os.getpid())
+        touch_colab_activity(args.profile, args.session, busy=True, pid=os.getpid(), status_line=sline)
         record_worker_state(
             wid,
             {
@@ -447,9 +522,11 @@ def cmd_colab(args: argparse.Namespace) -> int:
                 "kind": "WORKING",
                 "statusLine": sline,
                 "pid": os.getpid(),
+                "detached": False,
                 "startedTs": int(t0),
             },
         )
+        _refresh_panel_resources(async_bg=True)
         cenv = colab_env(pdir) if pdir is not None else os.environ.copy()
         try:
             r = subprocess.run(cmd, input=cell, env=cenv, capture_output=True, text=True, timeout=args.timeout + 30)
@@ -459,23 +536,55 @@ def cmd_colab(args: argparse.Namespace) -> int:
             out_txt = (exc.stdout or b"").decode("utf-8", "ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             err_txt = f"colab exec timed out after {args.timeout + 30}s\n"
         dt = round(time.time() - t0, 1)
-        record_worker_state(
-            wid,
-            {
-                "kind": "DONE" if rc == 0 else "ERROR",
-                "statusLine": f"Finished ({dt}s) · {sline}" if rc == 0 else f"Exit {rc} ({dt}s) · {sline}",
-                "durationSec": dt,
-                "pid": None,
-            },
-        )
-        if not getattr(args, "keep", False):
-            subprocess.run(colab_base_cmd(pdir) + ["stop", "-s", args.session], env=cenv, capture_output=True, text=True, timeout=60)
-            drop_colab_activity(args.profile, args.session)
-            _refresh_panel_resources()
+        scrubbed_out = scrub_colab_output(out_txt)
+        scrubbed_err = scrub_colab_output(err_txt)
+        first_out = next((ln.strip() for ln in scrubbed_out.splitlines() if ln.strip()), "")
+        detached_active = bool(getattr(args, "keep", False)) and rc == 0 and bool(DETACHED_RUNNING_RE.match(first_out))
+        if detached_active:
+            owner_pid = os.getppid()
+            dline = f"Detached job active ({first_out[:80]})"
+            record_worker_state(
+                wid,
+                {
+                    "service": "colab",
+                    "profile": args.profile,
+                    "session": args.session,
+                    "project": os.environ.get("GEMINI_PROJECT") or None,
+                    "kind": "WORKING",
+                    "statusLine": dline,
+                    "pid": owner_pid,
+                    "detached": True,
+                },
+            )
+            touch_colab_activity(
+                args.profile,
+                args.session,
+                busy=True,
+                pid=owner_pid,
+                detached=True,
+                status_line=dline,
+            )
+            _refresh_panel_resources(async_bg=True)
         else:
-            touch_colab_activity(args.profile, args.session, busy=False)
-        sys.stdout.write(scrub_colab_output(out_txt) + ("\n" if out_txt and not out_txt.endswith("\n") else ""))
-        sys.stderr.write(scrub_colab_output(err_txt) + ("\n" if err_txt and not err_txt.endswith("\n") else ""))
+            record_worker_state(
+                wid,
+                {
+                    "kind": "DONE" if rc == 0 else "ERROR",
+                    "statusLine": f"Finished ({dt}s) · {sline}" if rc == 0 else f"Exit {rc} ({dt}s) · {sline}",
+                    "durationSec": dt,
+                    "pid": None,
+                    "detached": False,
+                },
+            )
+            if not getattr(args, "keep", False):
+                subprocess.run(colab_base_cmd(pdir) + ["stop", "-s", args.session], env=cenv, capture_output=True, text=True, timeout=60)
+                drop_colab_activity(args.profile, args.session)
+                _refresh_panel_resources()
+            else:
+                touch_colab_activity(args.profile, args.session, busy=False)
+                _refresh_panel_resources(async_bg=True)
+        sys.stdout.write(scrubbed_out + ("\n" if scrubbed_out and not scrubbed_out.endswith("\n") else ""))
+        sys.stderr.write(scrubbed_err + ("\n" if scrubbed_err and not scrubbed_err.endswith("\n") else ""))
         return rc
 
     if sub in ("reap", "reaper"):
