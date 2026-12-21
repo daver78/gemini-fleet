@@ -187,7 +187,11 @@ def stop_colab_reaper() -> dict[str, Any]:
 
 
 def colab_list_sessions(profile_dir: Path | None) -> list[str]:
-    """Query live Colab session names from Google's server for one profile."""
+    """Query live named Colab session names from Google's server for one profile.
+
+    Skips unnamed ``[?]`` entries (which often belong to another isolated profile's ``sessions.json``
+    sharing the same Google account as the default ADC config).
+    """
     env = colab_env(profile_dir) if profile_dir is not None else os.environ.copy()
     r = subprocess.run(
         colab_base_cmd(profile_dir) + ["sessions"],
@@ -201,8 +205,10 @@ def colab_list_sessions(profile_dir: Path | None) -> list[str]:
     out: list[str] = []
     for line in (r.stdout or "").splitlines():
         m = re.match(r"^\s*\[([^\]]+)\]\s+\S", line)
-        if m and m.group(1).strip().lower() != "colab":
-            out.append(m.group(1).strip())
+        if m:
+            sname = m.group(1).strip()
+            if sname and sname != "?" and sname.lower() != "colab":
+                out.append(sname)
     return out
 
 

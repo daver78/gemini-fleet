@@ -52,6 +52,15 @@ class ResourcesAndColabTests(unittest.TestCase):
         self.assertIsNotNone(colab_mod.PMU_FORBIDDEN_RE.search("export ZED_BENCH_REQUIRE_PMU = true"))
         self.assertIsNone(colab_mod.PMU_FORBIDDEN_RE.search("cargo test --workspace"))
 
+    def test_colab_list_sessions_skips_unnamed_question_mark_entries(self) -> None:
+        fake_out = (
+            "[?] m-hm-euw4c0-abc123 | Hardware: CPU | Shape: High-RAM | Variant: DEFAULT\n"
+            "[hm_gemini0_1] m-hm-use1d0-def456 | Hardware: CPU | Shape: High-RAM | Variant: DEFAULT\n"
+        )
+        m = mock.Mock(returncode=0, stdout=fake_out)
+        with mock.patch.object(colab_mod.subprocess, "run", return_value=m):
+            self.assertEqual(colab_mod.colab_list_sessions(None), ["hm_gemini0_1"])
+
     def test_zero_standby_reaper_stops_stale_running_and_spares_live_pid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             prof_dir = pathlib.Path(td) / "gemini0"
