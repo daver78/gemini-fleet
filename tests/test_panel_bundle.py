@@ -66,6 +66,23 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         self.assertIn('"steps":', state_py)
         self.assertIn('"steps": steps', watcher_py)
 
+    def test_backend_scan_fstring_renders_valid_js(self) -> None:
+        from unittest import mock
+        from gemini_fleet.backend import rpc
+
+        captured: list[str] = []
+
+        def fake_ab_eval(js: str, timeout: int = 60, **_kw):
+            captured.append(js)
+            return [{"name": "u0", "acct": 0, "convId": "abc123", "status": 200, "stepCount": 1, "steps": [{"idx": 1, "title": "hi"}]}]
+
+        with mock.patch.object(rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+             mock.patch.object(rpc, "ab_eval", side_effect=fake_ab_eval):
+            rows = rpc.backend_scan([{"name": "u0", "acct": 0, "convId": "abc123"}], spacing_ms=100)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("idx: idx + 1", captured[0])
+
     def test_node_syntax_check_if_available(self) -> None:
         node = shutil.which("node")
         if not node:

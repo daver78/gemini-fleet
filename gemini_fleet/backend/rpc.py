@@ -68,10 +68,10 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
           const respText = cand?.[1]?.[0] || '';
           const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 160);
           const rawSteps = Array.isArray(cand?.[37]?.[1]) ? cand[37][1] : [];
-          const steps = rawSteps.map((st, idx) => ({
+          const steps = rawSteps.map((st, idx) => ({{
             idx: idx + 1,
             title: String(st?.[6] || st?.[0]?.[0] || '').trim(),
-          }));
+          }}));
           const stepCount = steps.length;
           const lastStep = stepCount > 0 ? steps[stepCount - 1].title : '';
           const rawTurn = JSON.stringify(t);
