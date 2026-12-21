@@ -350,7 +350,7 @@
     sess.candState = candState;
     sess.stepCount = stepCount;
     sess.lastStep = lastStep;
-    sess.steps = steps.slice(-40);
+    sess.steps = steps;
     sess.respTail = respTail;
     sess.respFull = respText.slice(-10000);
     sess.dlUrls = dlUrls;

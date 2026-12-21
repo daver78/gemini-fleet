@@ -307,6 +307,7 @@
                   onClick: () => {
                     state.drawerKey = key;
                     renderModals();
+                    pollAllSessions(key).catch(() => {});
                   },
                 })
               : null

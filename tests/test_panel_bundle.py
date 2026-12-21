@@ -53,6 +53,19 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         self.assertNotIn("state.settings.autoApprove", bundle)
         self.assertIn("Auto-denied Google Drive/Apps connector", bundle)
 
+    def test_inspect_modal_and_backend_preserve_all_steps(self) -> None:
+        bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
+        rpc_py = (REPO_ROOT / "gemini_fleet" / "backend" / "rpc.py").read_text(encoding="utf-8")
+        state_py = (REPO_ROOT / "gemini_fleet" / "backend" / "state.py").read_text(encoding="utf-8")
+        watcher_py = (REPO_ROOT / "gemini_fleet" / "backend" / "watcher.py").read_text(encoding="utf-8")
+        self.assertNotIn("steps.slice(-40)", bundle)
+        self.assertIn("Array.isArray(it.steps)", bundle)
+        self.assertIn("pollAllSessions(key)", bundle)
+        self.assertIn("displaySteps.push({ idx: reportedCount, title: s.lastStep })", bundle)
+        self.assertIn("rawSteps.map", rpc_py)
+        self.assertIn('"steps":', state_py)
+        self.assertIn('"steps": steps', watcher_py)
+
     def test_node_syntax_check_if_available(self) -> None:
         node = shutil.which("node")
         if not node:

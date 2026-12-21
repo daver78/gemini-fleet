@@ -111,7 +111,17 @@
 
     if (state.drawerKey && state.sessions[state.drawerKey]) {
       const s = state.sessions[state.drawerKey];
-      const stepsText = (s.steps || []).map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
+      const displaySteps = Array.isArray(s.steps) ? s.steps.slice() : [];
+      const reportedCount = Number(s.stepCount || 0);
+      if (s.lastStep && reportedCount > 0) {
+        const hasReportedIdx = displaySteps.some((st) => Number(st.idx) === reportedCount);
+        const lastRec = displaySteps.length > 0 ? displaySteps[displaySteps.length - 1] : null;
+        if (!hasReportedIdx && (!lastRec || lastRec.title !== s.lastStep || reportedCount > Number(lastRec.idx || 0))) {
+          displaySteps.push({ idx: reportedCount, title: s.lastStep });
+        }
+      }
+      const totalStepCount = Math.max(reportedCount, displaySteps.length);
+      const stepsText = displaySteps.map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
       const overlay = el(
         'div',
         { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; renderModals(); } } },
@@ -137,7 +147,7 @@
             style: { fontSize: '11.5px', color: '#94a3b8' },
             text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
-          el('div', { className: 'zf-section-title', text: `Status Updates (${s.stepCount || 0})` }),
+          el('div', { className: 'zf-section-title', text: `Status Updates (${totalStepCount})` }),
           el('pre', { className: 'zf-pre', text: stepsText }),
           el('div', { className: 'zf-section-title', text: 'Final Output' }),
           el('pre', { className: 'zf-pre', text: s.respFull || s.respTail || '(empty)' })

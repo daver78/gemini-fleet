@@ -245,9 +245,9 @@
             respId: it.respId || null,
             stepCount: Number(it.stepCount || 0),
             lastStep: String(it.lastStep || ''),
-            steps: [],
+            steps: Array.isArray(it.steps) ? it.steps : (it.lastStep && it.stepCount ? [{ idx: Number(it.stepCount), title: String(it.lastStep) }] : []),
             respTail: String(it.respTail || ''),
-            respFull: '',
+            respFull: String(it.respFull || ''),
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
             zipNames: Array.isArray(it.zipNames) ? it.zipNames : [],
             tsSec: it.tsSec || null,
@@ -268,6 +268,7 @@
             s.kind = 'FREE';
             s.lastStep = '';
             s.stepCount = 0;
+            s.steps = [];
             s.respId = null;
             s.lastPollTs = nowSec;
           } else {
@@ -286,7 +287,22 @@
               if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (typeof it.stepCount === 'number' && (it.stepCount > 0 || !sameResp)) s.stepCount = it.stepCount;
               if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
+              if (Array.isArray(it.steps) && (it.steps.length > 0 || !sameResp)) {
+                s.steps = it.steps;
+              } else if (!sameResp) {
+                s.steps = (s.lastStep && s.stepCount > 0) ? [{ idx: s.stepCount, title: s.lastStep }] : [];
+              } else if (s.lastStep && s.stepCount > 0) {
+                const cur = Array.isArray(s.steps) ? s.steps.slice() : [];
+                const lastRec = cur.length > 0 ? cur[cur.length - 1] : null;
+                if (!lastRec || Number(lastRec.idx || 0) < s.stepCount || lastRec.title !== s.lastStep) {
+                  const existingIdx = cur.findIndex((st) => Number(st.idx) === s.stepCount);
+                  if (existingIdx >= 0) cur[existingIdx] = { idx: s.stepCount, title: s.lastStep };
+                  else cur.push({ idx: s.stepCount, title: s.lastStep });
+                  s.steps = cur;
+                }
+              }
               if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
+              if (typeof it.respFull === 'string' && (it.respFull || !sameResp)) s.respFull = it.respFull;
               if (Array.isArray(it.dlUrls)) s.dlUrls = it.dlUrls;
               if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);

@@ -317,6 +317,7 @@
           respId: s.respId,
           stepCount: s.stepCount,
           lastStep: s.lastStep,
+          steps: Array.isArray(s.steps) ? s.steps : [],
           respTail: s.respTail,
           dlUrls: s.dlUrls,
           zipNames: s.zipNames,
@@ -1017,7 +1018,7 @@
     sess.candState = candState;
     sess.stepCount = stepCount;
     sess.lastStep = lastStep;
-    sess.steps = steps.slice(-40);
+    sess.steps = steps;
     sess.respTail = respTail;
     sess.respFull = respText.slice(-10000);
     sess.dlUrls = dlUrls;
@@ -2370,6 +2371,7 @@
                   onClick: () => {
                     state.drawerKey = key;
                     renderModals();
+                    pollAllSessions(key).catch(() => {});
                   },
                 })
               : null
@@ -2513,7 +2515,17 @@
 
     if (state.drawerKey && state.sessions[state.drawerKey]) {
       const s = state.sessions[state.drawerKey];
-      const stepsText = (s.steps || []).map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
+      const displaySteps = Array.isArray(s.steps) ? s.steps.slice() : [];
+      const reportedCount = Number(s.stepCount || 0);
+      if (s.lastStep && reportedCount > 0) {
+        const hasReportedIdx = displaySteps.some((st) => Number(st.idx) === reportedCount);
+        const lastRec = displaySteps.length > 0 ? displaySteps[displaySteps.length - 1] : null;
+        if (!hasReportedIdx && (!lastRec || lastRec.title !== s.lastStep || reportedCount > Number(lastRec.idx || 0))) {
+          displaySteps.push({ idx: reportedCount, title: s.lastStep });
+        }
+      }
+      const totalStepCount = Math.max(reportedCount, displaySteps.length);
+      const stepsText = displaySteps.map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
       const overlay = el(
         'div',
         { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; renderModals(); } } },
@@ -2539,7 +2551,7 @@
             style: { fontSize: '11.5px', color: '#94a3b8' },
             text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
-          el('div', { className: 'zf-section-title', text: `Status Updates (${s.stepCount || 0})` }),
+          el('div', { className: 'zf-section-title', text: `Status Updates (${totalStepCount})` }),
           el('pre', { className: 'zf-pre', text: stepsText }),
           el('div', { className: 'zf-section-title', text: 'Final Output' }),
           el('pre', { className: 'zf-pre', text: s.respFull || s.respTail || '(empty)' })
@@ -2797,9 +2809,9 @@
             respId: it.respId || null,
             stepCount: Number(it.stepCount || 0),
             lastStep: String(it.lastStep || ''),
-            steps: [],
+            steps: Array.isArray(it.steps) ? it.steps : (it.lastStep && it.stepCount ? [{ idx: Number(it.stepCount), title: String(it.lastStep) }] : []),
             respTail: String(it.respTail || ''),
-            respFull: '',
+            respFull: String(it.respFull || ''),
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
             zipNames: Array.isArray(it.zipNames) ? it.zipNames : [],
             tsSec: it.tsSec || null,
@@ -2820,6 +2832,7 @@
             s.kind = 'FREE';
             s.lastStep = '';
             s.stepCount = 0;
+            s.steps = [];
             s.respId = null;
             s.lastPollTs = nowSec;
           } else {
@@ -2838,7 +2851,22 @@
               if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (typeof it.stepCount === 'number' && (it.stepCount > 0 || !sameResp)) s.stepCount = it.stepCount;
               if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
+              if (Array.isArray(it.steps) && (it.steps.length > 0 || !sameResp)) {
+                s.steps = it.steps;
+              } else if (!sameResp) {
+                s.steps = (s.lastStep && s.stepCount > 0) ? [{ idx: s.stepCount, title: s.lastStep }] : [];
+              } else if (s.lastStep && s.stepCount > 0) {
+                const cur = Array.isArray(s.steps) ? s.steps.slice() : [];
+                const lastRec = cur.length > 0 ? cur[cur.length - 1] : null;
+                if (!lastRec || Number(lastRec.idx || 0) < s.stepCount || lastRec.title !== s.lastStep) {
+                  const existingIdx = cur.findIndex((st) => Number(st.idx) === s.stepCount);
+                  if (existingIdx >= 0) cur[existingIdx] = { idx: s.stepCount, title: s.lastStep };
+                  else cur.push({ idx: s.stepCount, title: s.lastStep });
+                  s.steps = cur;
+                }
+              }
               if (typeof it.respTail === 'string' && it.respTail) s.respTail = it.respTail;
+              if (typeof it.respFull === 'string' && (it.respFull || !sameResp)) s.respFull = it.respFull;
               if (Array.isArray(it.dlUrls)) s.dlUrls = it.dlUrls;
               if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);

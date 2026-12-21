@@ -161,6 +161,9 @@ def classify_and_update_state(
             resp_id = r.get("respId")
             step_count = int(r.get("stepCount") or 0)
             last_step = str(r.get("lastStep") or "")
+            raw_steps = r.get("steps")
+            steps = list(raw_steps) if isinstance(raw_steps, list) else (list(prev.get("steps") or []) if prev.get("respId") == resp_id else [])
+            resp_full = str(r.get("respFull") or (prev.get("respFull") if prev.get("respId") == resp_id else "") or "")
             cand_state = r.get("candState")
             prev_step_count = prev.get("stepCount")
             changed = (
@@ -196,6 +199,8 @@ def classify_and_update_state(
                     cand_state = prev.get("candState")
                     step_count = int(prev.get("stepCount") or 0)
                     last_step = str(prev.get("lastStep") or "")
+                    steps = list(prev.get("steps") or [])
+                    resp_full = str(prev.get("respFull") or "")
                     err_streak = int(prev.get("errStreak") or 0) + 1
                 else:
                     kind = "ERROR"
@@ -231,6 +236,8 @@ def classify_and_update_state(
                 "candState": cand_state,
                 "stepCount": step_count,
                 "lastStep": last_step,
+                "steps": steps,
+                "respFull": resp_full[-10000:],
                 "lastChangeTs": last_change_ts,
                 "firstSeenTs": first_seen_ts,
                 "lastPollTs": now,
@@ -244,6 +251,8 @@ def classify_and_update_state(
                 "candState": cand_state,
                 "stepCount": step_count,
                 "lastStep": last_step,
+                "steps": steps,
+                "respFull": resp_full[-10000:],
                 "lastChangeTs": last_change_ts,
                 "kind": kind,
                 "isAcked": is_acked,

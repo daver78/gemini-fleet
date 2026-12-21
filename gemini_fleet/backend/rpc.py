@@ -67,9 +67,13 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
           const cand = t?.[3]?.[0]?.[0];
           const respText = cand?.[1]?.[0] || '';
           const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 160);
-          const steps = cand?.[37]?.[1];
-          const stepCount = Array.isArray(steps) ? steps.length : 0;
-          const lastStep = stepCount > 0 ? String(steps[stepCount - 1]?.[6] || steps[stepCount - 1]?.[0]?.[0] || '').trim() : '';
+          const rawSteps = Array.isArray(cand?.[37]?.[1]) ? cand[37][1] : [];
+          const steps = rawSteps.map((st, idx) => ({
+            idx: idx + 1,
+            title: String(st?.[6] || st?.[0]?.[0] || '').trim(),
+          }));
+          const stepCount = steps.length;
+          const lastStep = stepCount > 0 ? steps[stepCount - 1].title : '';
           const rawTurn = JSON.stringify(t);
           const dlUrls = [...new Set(rawTurn.match(/https:\\/\\/contribution\\.usercontent\\.google\\.com\\/download[^"\\\\]+/g) || [])]
             .map(u => u.replace(/\\\\u003d/g, '=').replace(/\\\\u0026/g, '&'));
@@ -91,7 +95,9 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
             respLen: respText.length,
             stepCount,
             lastStep: lastStep.slice(0, 120),
+            steps,
             respTail: respText.slice(-500).replace(/\\s+/g, ' '),
+            respFull: respText.slice(-10000),
             dlUrls,
             zipNames: zipNames.slice(0, 6),
             hasApprovalCard,

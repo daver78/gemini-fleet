@@ -91,6 +91,7 @@
           respId: s.respId,
           stepCount: s.stepCount,
           lastStep: s.lastStep,
+          steps: Array.isArray(s.steps) ? s.steps : [],
           respTail: s.respTail,
           dlUrls: s.dlUrls,
           zipNames: s.zipNames,
