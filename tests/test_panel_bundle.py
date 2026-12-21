@@ -47,6 +47,12 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         self.assertIn("O_TMPFILE", readme)
         self.assertIn("fleet_resources.py onboard", readme)
 
+    def test_panel_always_auto_approves_without_checkbox_and_denies_drive(self) -> None:
+        bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
+        self.assertNotIn("Auto-Approve confirmations", bundle)
+        self.assertNotIn("state.settings.autoApprove", bundle)
+        self.assertIn("Auto-denied Google Drive/Apps connector", bundle)
+
     def test_node_syntax_check_if_available(self) -> None:
         node = shutil.which("node")
         if not node:

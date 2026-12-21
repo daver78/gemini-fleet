@@ -414,7 +414,7 @@
           const prevKind = s.kind;
           updateSessionFromTurn(s, r);
           touchedAccts.add(s.acct);
-          if (s.kind === 'APPROVAL' && state.settings.autoApprove) {
+          if (s.kind === 'APPROVAL') {
             newlyApprovals.push(s);
           }
           if (prevKind !== s.kind && prevKind !== 'UNKNOWN') {

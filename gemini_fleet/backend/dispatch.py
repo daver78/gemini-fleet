@@ -584,6 +584,7 @@ def backend_approve_batch(
   const DENY_RE = /connect these google apps|google workspace|google drive|gmail|google calendar|google keep|google tasks|youtube/i;
   const cardTxt = card ? `${{card.headerText || ''}} ${{card.bodyText || ''}}` : '';
   let actionQuery = 'Allow';
+  let decision = 'approved';
   if (card && HANDOFF_RE.test(cardTxt)) {{
     const allBtns = [
       ...(card?.groupedSecondaryActions || []),
@@ -595,8 +596,19 @@ def backend_approve_batch(
     actionQuery = noBtn?.action?.userQuery
       ? String(noBtn.action.userQuery)
       : 'No thank you — decline personal assistant handoff and continue my task.';
+    decision = 'declined_handoff';
   }} else if (card && DENY_RE.test(cardTxt)) {{
-    return JSON.stringify({{ ok: false, refused: 'google_connector_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
+    const secBtns = [
+      ...(card?.groupedSecondaryActions || []),
+      ...(card?.secondaryButtons || []),
+      ...(card?.groupedPrimaryActions || []),
+      ...(card?.primaryButtons || []),
+    ];
+    const denyBtn = secBtns.find(a => /deny|decline|don'?t\\s+(?:allow|connect)|cancel|no\\s+thank|not\\s+now|dismiss|skip/i.test(String(a?.labelText || '')));
+    actionQuery = denyBtn?.action?.userQuery
+      ? String(denyBtn.action.userQuery)
+      : 'Deny — do not connect Google Drive or Google Workspace apps; continue the task locally.';
+    decision = 'auto_denied_google_connector';
   }} else {{
     const primaryList = [...(card?.groupedPrimaryActions || []), ...(card?.primaryButtons || [])];
     const allowBtn = primaryList.find(a => /allow|confirm|proceed|approve|run/i.test(String(a?.labelText || ''))) || primaryList[0];
@@ -629,7 +641,7 @@ def backend_approve_batch(
       verify = {{ err: String(e) }};
     }}
   }}
-  return JSON.stringify({{ ok: !!send.ok, actionQuery, cardHeader: card?.headerText || null, send, verify }});
+  return JSON.stringify({{ ok: !!send.ok, decision, actionQuery, cardHeader: card?.headerText || null, send, verify }});
 }})()"""
         try:
             res = ab_eval(js, timeout=30, retries=0)
@@ -666,6 +678,7 @@ def backend_approve_batch(
             "acct": acct,
             "convId": cid,
             "ok": ok,
+            "decision": res.get("decision"),
             "effortVerified": verify.get("thinkingLevel") == send.get("requestedThinkingLevel"),
             "actionQuery": res.get("actionQuery"),
             "cardHeader": res.get("cardHeader"),

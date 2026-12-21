@@ -277,7 +277,7 @@ python3 panel/build.py --check
 
 - **Never** log, commit, or transmit cookies, `SNlM0e` XSRF tokens, OAuth refresh tokens, `sessions.json`, or `GOOGLE_GEMINI_API_KEY_*` values.
 - **Never** bypass CAPTCHAs, `/sorry` challenges, or anti-bot checks — every RPC uses `redirect: "manual"` and halts fail-closed on the first redirect or HTTP `429` for human resolution.
-- **Never** approve Google Apps / Drive / Gmail / Calendar / Keep / Tasks / YouTube connector prompts; always decline personal-assistant `"Hand off tasks to Gemini"` dialogs with `"No thank you"`.
+- **Never** approve Google Apps / Drive / Gmail / Calendar / Keep / Tasks / YouTube connector prompts — always **auto-deny** them programmatically while auto-approving normal tool confirmations (with no manual checkbox required), and always decline personal-assistant `"Hand off tasks to Gemini"` dialogs with `"No thank you"`.
 
 ## License
 

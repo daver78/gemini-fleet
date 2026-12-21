@@ -26,21 +26,7 @@
           renderSessions();
         },
       });
-      const autoApproveLbl = el(
-        'label',
-        { className: 'zf-toggle' },
-        el('input', {
-          type: 'checkbox',
-          checked: state.settings.autoApprove,
-          onChange: (e) => {
-            state.settings.autoApprove = e.target.checked;
-            persistState();
-            addLog('info', `Auto-Approve ${e.target.checked ? 'enabled' : 'disabled'}.`);
-          },
-        }),
-        'Auto-Approve confirmations (denies Drive connect)'
-      );
-      controlsBarEl.append(acctSelEl, projSelEl, searchInput, autoApproveLbl);
+      controlsBarEl.append(acctSelEl, projSelEl, searchInput);
       controlsMounted = true;
     }
     if (acctSelEl) {

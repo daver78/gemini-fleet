@@ -301,15 +301,42 @@
                 ...(card?.primaryButtons || []),
               ];
               const noThanksBtn = allBtns.find((a) => /no\s+thank\s*you|no\s+thanks|not\s+now|dismiss/i.test(String(a?.labelText || '')));
-              if (noThanksBtn?.action?.userQuery) {
-                const res = await panelGqlSendTask({ acct, convId: act.convId, text: String(noThanksBtn.action.userQuery), isConfirmation: true });
-                state.lastAcctActionTs[acct] = Date.now();
-                addLog(res.ok ? 'ok' : 'warn', `Declined "Hand off tasks to Gemini" ("${noThanksBtn.action.userQuery}") on ${act.name} (u/${acct}).`);
-              } else {
-                addLog('warn', `Refused "Hand off tasks to Gemini" personal-assistant prompt on ${act.name} (u/${acct}); click "No thank you" if shown.`);
+              const declineQuery = noThanksBtn?.action?.userQuery
+                ? String(noThanksBtn.action.userQuery)
+                : 'No thank you — decline personal assistant handoff and continue my task.';
+              const res = await panelGqlSendTask({ acct, convId: act.convId, text: declineQuery, isConfirmation: true });
+              state.lastAcctActionTs[acct] = Date.now();
+              if (res.blocked) {
+                triggerCaptchaGate(acct, `https://gemini.google.com/u/${acct}/app/${act.convId}`, res.blocked);
+                break;
+              }
+              addLog(res.ok ? 'ok' : 'warn', `Auto-declined "Hand off tasks to Gemini" ("${declineQuery}") on ${act.name} (u/${acct}).`);
+              if (res.ok) {
+                await sleep(2000);
+                await pollAllSessions(`${acct}:${act.convId}`);
               }
             } else if (card && DENY_CTX_RE.test(cardTxt)) {
-              addLog('warn', `Refused Google connector dialog on ${act.name} (u/${acct}).`);
+              const secBtns = [
+                ...(card?.groupedSecondaryActions || []),
+                ...(card?.secondaryButtons || []),
+                ...(card?.groupedPrimaryActions || []),
+                ...(card?.primaryButtons || []),
+              ];
+              const denyBtn = secBtns.find((a) => /deny|decline|don'?t\s+(?:allow|connect)|cancel|no\s+thank|not\s+now|dismiss|skip/i.test(String(a?.labelText || '')));
+              const denyQuery = denyBtn?.action?.userQuery
+                ? String(denyBtn.action.userQuery)
+                : 'Deny — do not connect Google Drive or Google Workspace apps; continue the task locally.';
+              const res = await panelGqlSendTask({ acct, convId: act.convId, text: denyQuery, isConfirmation: true });
+              state.lastAcctActionTs[acct] = Date.now();
+              if (res.blocked) {
+                triggerCaptchaGate(acct, `https://gemini.google.com/u/${acct}/app/${act.convId}`, res.blocked);
+                break;
+              }
+              addLog(res.ok ? 'warn' : 'err', `Auto-denied Google Drive/Apps connector ("${denyQuery}") on ${act.name} (u/${acct}).`);
+              if (res.ok) {
+                await sleep(2000);
+                await pollAllSessions(`${acct}:${act.convId}`);
+              }
             } else {
               const btns = [...(card?.groupedPrimaryActions || []), ...(card?.primaryButtons || [])];
               const allowBtn = btns.find((a) => /allow|confirm|proceed|approve|run/i.test(String(a?.labelText || ''))) || btns[0];
