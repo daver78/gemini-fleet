@@ -1,0 +1,49 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / JS tooling
+node_modules/
+npm-debug.log*
+
+# Secrets, credentials, and runtime fleet state (NEVER commit!)
+.env
+.env.*
+*.key
+*.pem
+auth.json
+adc.json
+application_default_credentials.json
+sessions.json
+gemini_backend_sessions.json
+gemini_backend_state.json
+gemini_bus_roster.json
+fleet_resources_state.json
+active_resource_workers.json
+resource_cooldowns.json
+colab_activity.json
+onboarding_complete.json
+*.lock
+*.pid
+*.log
+*.jsonl
+*.tmp
+
+# Editor & OS artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

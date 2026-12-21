@@ -1,0 +1,779 @@
+"""Zero-tab GraphQL task dispatch: new workers, prompts, slot claiming, approvals, janitors & queues."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+import time
+from typing import Any
+
+from ..browser import ab_eval, broadcast_panel_sync, check_hub_and_sorry_gate
+from ..config import (
+    DEFAULT_EFFORT,
+    DEFAULT_MODEL,
+    MAX_WORKERS_PER_ACCOUNT,
+    ensure_project_header,
+    extract_project_from_text,
+    sanitize_project_name,
+    state_lock,
+)
+from ..js_snippets import GQL_HELPER_JS
+from .rpc import backend_delete_conversation, backend_release_workers, backend_scan
+from .state import (
+    assert_project_ownership,
+    load_sessions_raw,
+    load_state,
+    mark_acked,
+    push_hydrated_state_to_panel,
+    resolve_target,
+    save_sessions_raw,
+    save_state,
+)
+
+DEFAULT_CONTINUE_PROMPT = os.environ.get(
+    "GEMINI_CONTINUE_PROMPT",
+    "Continue right from your persisted workspace without resetting prior work. "
+    "MR. BOXINGTON (`mbx`) MULTI-PROJECT SHARED-VM BUILD & DISK PROTOCOL (CRITICAL — all sibling sessions "
+    "across one or more projects on this account share ONE ~7.8 GiB / 0-swap / ~20 GiB XFS ~471k-inode VM): "
+    "(1) For Rust/C/C++ builds, source `scripts/sandbox_mbx_env.sh` if present in your repo (or `/working_dir/.mbx/sandbox_mbx_env.sh`) "
+    "so ALL projects on this VM share the ONE machine-wide `mbx` v2.2.0 scheduler while isolating per-project shims/views "
+    "(NEVER delete `/working_dir/.mbx` or sibling active checkouts). If cloning fresh, always use `git clone --depth 50`. "
+    "Immediately delete `build/cargo/doc` right after `cargo doc` passes (~50k inodes!) and `build/cov` right after `cargo llvm-cov` passes (~5 GiB!). "
+    "(2) Finish all remaining implementation, formatting, lint, test, coverage, and benchmark verification gates. "
+    "AFTER all verification passes, run `git fetch --depth 50 origin main && git rebase origin/main` (recording exact BASE_COMMIT); "
+    "if there are any merge conflicts or colliding upstream edits, resolve them and re-run all verification gates until clean on latest origin/main. "
+    "Verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, IMMEDIATELY remove that detached worktree and run `git worktree prune`, "
+    "write the downloadable `.zip` archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`, and any required coverage/benchmark summaries) "
+    "outside the repo directory, and IMMEDIATELY delete all resources you no longer need: unless your original prompt explicitly asked you to keep the build tree "
+    "in place for session reuse (`mbx_cleanup_after_zip --keep-build`), treat this as a one-off session and remove all unused worktrees, build/cov/target trees, "
+    "temp scratch, and your checkout directory (`mbx_cleanup_after_zip`), keeping ONLY the shared Mr. Boxington cache (`/working_dir/.mbx`) if using Rust. "
+    "Do NOT stop to ask for confirmation.",
+)
+
+
+def build_account_janitor_prompt(acct: int) -> str:
+    """Build an allowlist-guarded shared-VM disk & PID janitor prompt protecting ALL active projects on ``acct``."""
+    entries = load_sessions_raw()
+    live_cids = sorted({str(e["convId"]) for e in entries if int(e.get("acct", -1)) == int(acct) and e.get("convId")})
+    allow_csv = " ".join(f"c_{c}" for c in live_cids)
+    return (
+        f"URGENT SHARED-VM DISK & PID JANITOR (run FIRST on account u{acct} before continuing your task): "
+        "The shared sandbox container (`/working_dir` `/dev/vdb` 20 GiB / ~471k inodes + container `pids.max` process limit) "
+        "hit disk/inode exhaustion OR `[Errno 11] Resource temporarily unavailable` PID exhaustion because completed/released "
+        "conversations (`c_<deadConvId>`), stray background processes, unused git worktrees, and old build trees were left behind. "
+        "Execute this SAFE, ALLOWLIST-GUARDED cleanup right now:\n"
+        "1. Print BEFORE stats: `ps -e --no-headers | wc -l; ps -eo pid,ppid,etime,comm,args | head -n 40; df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 35`\n"
+        f"2. EXACT live-session allowlist across ALL projects on u{acct} (NEVER delete these dirs, nor `.mbx`, `.cargo`, `.tmp`, `.zed_shared_bin`):\n"
+        f"   `LIVE_ALLOW=\" {allow_csv} \"`\n"
+        "3. Safely clear stray/orphan PIDs FIRST (NEVER kill PID 1, your own shell/subshell, or the sandbox shell daemon):\n"
+        "   Inspect `/proc/[0-9]*/cwd` and `ps -eo pid,etimes,comm,args`: terminate (`kill -TERM`, then `kill -KILL` after 2s) ONLY stray/orphan "
+        "`cargo`, `rustc`, `rust-lld`, `zedc`, `sleep`, `tail`, or `watch` processes whose `/proc/$pid/cwd` points into a dead `c_*` directory NOT in `$LIVE_ALLOW`, "
+        "OR stuck orphaned `sleep`/`tail` pollers with `etimes > 600`.\n"
+        "4. Safely reclaim disk space & inodes:\n"
+        "   a) Remove legacy pre-`mbx` shared target dirs: `rm -rf --one-file-system --preserve-root=all /working_dir/.zed_shared_target /working_dir/.zed_shared_target_* /working_dir/.shared_target* 2>/dev/null || true`\n"
+        "   b) Delete ONLY orphaned `/working_dir/c_*` directories whose basename is NOT in `$LIVE_ALLOW` AND has no active process cwd in `/proc/[0-9]*/cwd` (`rm -rf --one-file-system --preserve-root=all \"$d\"`).\n"
+        "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, `build/cov`, `target/llvm-cov-target`, and `target/debug/incremental` dirs with no files modified in the last 10 min. Also remove redundant `/working_dir/.cargo/registry/cache/*.crate` (>60m), prune stale git worktrees (`git worktree prune`), `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/*.profraw` (>20m).\n"
+        "   d) Persist the multi-project allowlist (`mkdir -p /working_dir/.mbx/bin && printf '%s\\n' $LIVE_ALLOW | awk 'NF' > /working_dir/.mbx/live_allowlist.txt`), tighten & run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=1.5GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!), and source `sandbox_mbx_env.sh` if present.\n"
+        "   e) If `/working_dir` still has `< 6 GiB` free or `< 150,000` free inodes, remove `build/cargo` / `target` inside idle (no file modified in last 20 min, no active proc) `$LIVE_ALLOW` checkouts.\n"
+        "5. Print AFTER stats: `ps -e --no-headers | wc -l; df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
+        "6. Immediately proceed with your assigned task and clean up all unneeded resources (`mbx_cleanup_after_zip`) once your `.zip` deliverable is written outside the repo. Do NOT stop to ask for confirmation."
+    )
+
+
+def _interleave_by_acct(items: list[Any], acct_fn: Any) -> list[Any]:
+    """Interleave items round-robin across Google account indices."""
+    by_acct: dict[int, list[Any]] = {}
+    for item in items:
+        by_acct.setdefault(int(acct_fn(item)), []).append(item)
+    ordered: list[Any] = []
+    accts = sorted(by_acct.keys())
+    idx = 0
+    while True:
+        added = False
+        for a in accts:
+            if idx < len(by_acct[a]):
+                ordered.append(by_acct[a][idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return ordered
+
+
+def _unclaim_slot_if_empty(acct: int, name: str) -> None:
+    """Release an optimistically claimed ``convId=None`` slot if RPC creation failed."""
+    with state_lock():
+        entries = load_sessions_raw()
+        for e in entries:
+            if int(e["acct"]) == acct and e["name"] == name and not e.get("convId"):
+                e["project"] = None
+        save_sessions_raw(entries)
+
+
+def backend_new_worker(
+    acct: int,
+    prompt: str,
+    name: str | None = None,
+    model: str | None = DEFAULT_MODEL,
+    effort: str | None = DEFAULT_EFFORT,
+    register: bool = True,
+    force: bool = False,
+    project: str | None = None,
+) -> dict[str, Any]:
+    """Create a brand-new Task worker via direct GraphQL ``executeSubscription`` (zero tabs/popups)."""
+    proj = sanitize_project_name(project) or extract_project_from_text(prompt)
+    prompt = ensure_project_header(prompt, proj)
+
+    with state_lock():
+        existing_entries = load_sessions_raw()
+        active_on_acct = [s for s in existing_entries if int(s["acct"]) == int(acct) and s.get("convId")]
+        if not force and len(active_on_acct) >= MAX_WORKERS_PER_ACCOUNT:
+            raise RuntimeError(
+                f"PER_ACCOUNT_WORKER_LIMIT: u/{acct} already has {len(active_on_acct)} active workers "
+                f"(hard server limit: {MAX_WORKERS_PER_ACCOUNT} concurrent tasks per account; pass --force to override)."
+            )
+        reserved_slot_name = name
+        if not reserved_slot_name:
+            free_on_acct = [
+                s for s in existing_entries
+                if int(s["acct"]) == int(acct) and not s.get("convId") and not s.get("project")
+            ]
+            if free_on_acct:
+                reserved_slot_name = free_on_acct[0]["name"]
+
+    gate = check_hub_and_sorry_gate()
+    if not gate.get("ok"):
+        raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
+    js = f"""(async () => {{
+{GQL_HELPER_JS}
+  const send = await gqlSendTaskTurn({{
+    acct: {int(acct)},
+    convId: null,
+    text: {json.dumps(prompt)},
+    model: {json.dumps(model or DEFAULT_MODEL)},
+    effort: {json.dumps(effort or DEFAULT_EFFORT)},
+    isConfirmation: false,
+  }});
+  let verify = null;
+  if (send.ok && send.convId) {{
+    await new Promise(r => setTimeout(r, 2500));
+    const q = await gqlExecuteQuery({int(acct)}, 'SavedConversationPageQuery', {{ conversationId: 'c_' + send.convId }});
+    const t0 = q?.body?.data?.viewer?.conversationTurns?.edges?.[0]?.node;
+    const r = t0?.response || {{}};
+    verify = {{
+      reqId: t0?.currentTurnIdentifiers?.requestId || null,
+      modelAttr: r.modelAttributionName || null,
+      modeCategory: r.resolvedModeCategory || null,
+      thinkingLevel: r.thinkingLevel || null,
+      finalResponse: r.finalResponse,
+    }};
+  }}
+  return JSON.stringify({{ send, verify }});
+}})()"""
+    res = ab_eval(js, timeout=60, retries=0)
+    if not isinstance(res, dict):
+        return {"ok": False, "raw": res}
+    send = res.get("send") or {}
+    verify = res.get("verify") or {}
+    cid = send.get("convId")
+    ok = bool(send.get("ok") and cid)
+    worker_name = reserved_slot_name or (f"u{acct}_{cid[:6]}" if cid else f"u{acct}_new")
+    if ok and register and cid:
+        with state_lock():
+            entries = load_sessions_raw()
+            replaced = False
+            for e in entries:
+                if int(e["acct"]) == int(acct) and e["name"] == worker_name:
+                    e["convId"] = str(cid)
+                    e["project"] = proj
+                    replaced = True
+                    break
+            if not replaced:
+                entries.append({"name": worker_name, "acct": int(acct), "convId": str(cid), "project": proj})
+            save_sessions_raw(entries)
+            st = load_state()
+            now_ts = int(time.time())
+            st.setdefault("convs", {})[f"{int(acct)}:{cid}"] = {
+                "name": worker_name,
+                "acct": int(acct),
+                "convId": str(cid),
+                "project": proj,
+                "respId": verify.get("reqId") or send.get("reqId"),
+                "candState": [1],
+                "stepCount": 0,
+                "lastStep": "Starting turn…",
+                "lastChangeTs": now_ts,
+                "firstSeenTs": now_ts,
+                "lastPollTs": now_ts,
+                "errStreak": 0,
+                "kind": "LIVE",
+            }
+            save_state(st)
+        broadcast_panel_sync({
+            "type": "PROMPT_STARTED",
+            "acct": int(acct),
+            "convId": str(cid),
+            "respId": verify.get("reqId") or send.get("reqId"),
+            "name": worker_name,
+            "project": proj,
+        })
+    return {
+        "ok": ok,
+        "name": worker_name,
+        "acct": int(acct),
+        "convId": cid,
+        "project": proj,
+        "send": send,
+        "verify": verify,
+        "effortVerified": verify.get("thinkingLevel") == send.get("requestedThinkingLevel"),
+    }
+
+
+def backend_prompt_batch(
+    jobs: list[tuple[dict[str, Any], str]] | list[tuple[dict[str, Any], str, str | None, str | None]],
+    stagger_s: float = 2.0,
+    return_home: bool = True,
+    model: str | None = DEFAULT_MODEL,
+    effort: str | None = DEFAULT_EFFORT,
+    project: str | None = None,
+    force: bool = False,
+    skip_pre_scan: bool = False,
+    verify_delay_ms: int = 2500,
+) -> list[dict[str, Any]]:
+    """Submit prompts/resumes round-robin across accounts via zero-tab GraphQL ``executeSubscription``."""
+    _ = return_home
+    if not jobs:
+        return []
+    proj = sanitize_project_name(project)
+    gate = check_hub_and_sorry_gate()
+    if not gate.get("ok"):
+        raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
+
+    normalized: list[tuple[dict[str, Any], str, str | None, str | None]] = [
+        item if len(item) == 4 else (item[0], item[1], model, effort)
+        for item in jobs
+    ]
+    ordered = _interleave_by_acct(normalized, lambda it: it[0]["acct"])
+
+    last_acct_ts: dict[int, float] = {}
+    rate_limited_accts: set[int] = set()
+    results: list[dict[str, Any]] = []
+
+    for i, (tgt, text, j_model, j_effort) in enumerate(ordered):
+        acct = int(tgt["acct"])
+        name = str(tgt["name"])
+        if acct in rate_limited_accts:
+            results.append({"name": name, "acct": acct, "convId": tgt.get("convId"), "ok": False, "skipped_1095": True, "error": "skipped_after_acct_1095"})
+            continue
+        eff_proj = proj or extract_project_from_text(text) or sanitize_project_name(tgt.get("project"))
+
+        starting_fresh = False
+        old_unnamed_cid = None
+        cid = tgt.get("convId")
+        try:
+            with state_lock():
+                entries = load_sessions_raw()
+                slot = next((e for e in entries if int(e["acct"]) == acct and e["name"] == name), None)
+                if slot is not None:
+                    cur_owner = sanitize_project_name(slot.get("project"))
+                    cur_cid = slot.get("convId")
+                    if eff_proj and cur_owner and cur_owner != eff_proj and not force:
+                        raise RuntimeError(
+                            f"PROJECT_OWNERSHIP_CONFLICT: worker {name} belongs to project '{cur_owner}', refused for '{eff_proj}'"
+                        )
+                    cid = cur_cid
+                    if not cur_cid:
+                        starting_fresh = True
+                        if eff_proj:
+                            slot["project"] = eff_proj
+                            save_sessions_raw(entries)
+                    elif eff_proj and not cur_owner:
+                        starting_fresh = True
+                        old_unnamed_cid = cur_cid
+                        slot["convId"] = None
+                        slot["project"] = eff_proj
+                        save_sessions_raw(entries)
+                else:
+                    assert_project_ownership(tgt, eff_proj, allow_claim_unnamed=True, force=force)
+                    if not cid:
+                        starting_fresh = True
+        except Exception as exc:
+            results.append({"name": name, "acct": acct, "convId": cid, "ok": False, "error": str(exc)})
+            continue
+
+        prev_ts = last_acct_ts.get(acct, 0.0)
+        wait_acct = max(1.2, stagger_s) - (time.time() - prev_ts)
+        if prev_ts > 0 and wait_acct > 0:
+            time.sleep(wait_acct)
+
+        if old_unnamed_cid:
+            try:
+                backend_delete_conversation(acct, old_unnamed_cid)
+            except Exception:
+                pass
+
+        old_resp_id = tgt.get("respId")
+        if not starting_fresh and cid and not skip_pre_scan:
+            pre_scan = backend_scan([{"name": name, "acct": acct, "convId": cid, "project": eff_proj}], spacing_ms=50)
+            pre_rec = pre_scan[0] if pre_scan else {}
+            old_resp_id = pre_rec.get("respId")
+            if pre_rec.get("candState") == [1]:
+                results.append({"name": name, "acct": acct, "convId": cid, "ok": False, "error": "already_running_on_backend", "respId": old_resp_id})
+                continue
+
+        send_text = ensure_project_header(text, eff_proj) if starting_fresh else text
+        send_cid = None if starting_fresh else cid
+        use_model = j_model or model or DEFAULT_MODEL
+        use_effort = j_effort or effort or DEFAULT_EFFORT
+        js = f"""(async () => {{
+{GQL_HELPER_JS}
+  const send = await gqlSendTaskTurn({{
+    acct: {acct},
+    convId: {json.dumps(send_cid)},
+    text: {json.dumps(send_text)},
+    model: {json.dumps(use_model)},
+    effort: {json.dumps(use_effort)},
+    isConfirmation: false,
+  }});
+  let verify = null;
+  const targetCid = send.convId || {json.dumps(send_cid)};
+  if (send.ok && targetCid) {{
+    await new Promise(r => setTimeout(r, {int(verify_delay_ms)}));
+    try {{
+      const q = await gqlExecuteQuery({acct}, 'SavedConversationPageQuery', {{ conversationId: 'c_' + targetCid }});
+      const t0 = q?.body?.data?.viewer?.conversationTurns?.edges?.[0]?.node;
+      const r = t0?.response || {{}};
+      verify = {{
+        reqId: t0?.currentTurnIdentifiers?.requestId || null,
+        modelAttr: r.modelAttributionName || null,
+        modeCategory: r.resolvedModeCategory || null,
+        thinkingLevel: r.thinkingLevel || null,
+        finalResponse: r.finalResponse,
+        failed: r.responseFailed,
+      }};
+    }} catch (e) {{
+      verify = {{ err: String(e) }};
+    }}
+  }}
+  return JSON.stringify({{ send, verify }});
+}})()"""
+        try:
+            res = ab_eval(js, timeout=45, retries=0)
+        except Exception as exc:
+            if starting_fresh:
+                _unclaim_slot_if_empty(acct, name)
+            results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "error": str(exc)})
+            continue
+        last_acct_ts[acct] = time.time()
+        send = res.get("send") if isinstance(res, dict) else {}
+        verify = res.get("verify") if isinstance(res, dict) else {}
+        if isinstance(send, dict) and send.get("blocked"):
+            if starting_fresh:
+                _unclaim_slot_if_empty(acct, name)
+            results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "blocked": send})
+            break
+        final_cid = (send or {}).get("convId") or send_cid
+        new_req_id = (verify or {}).get("reqId") or (send or {}).get("reqId")
+        ok = bool(
+            isinstance(send, dict)
+            and send.get("ok")
+            and final_cid
+            and (starting_fresh or new_req_id != old_resp_id or (verify or {}).get("finalResponse") is False)
+        )
+        effort_ok = bool(verify and verify.get("thinkingLevel") == (send or {}).get("requestedThinkingLevel"))
+        if ok:
+            with state_lock():
+                entries = load_sessions_raw()
+                updated = False
+                for e in entries:
+                    if int(e["acct"]) == acct and e["name"] == name:
+                        e["convId"] = str(final_cid)
+                        if eff_proj:
+                            e["project"] = eff_proj
+                        updated = True
+                        break
+                if not updated:
+                    entries.append({"name": name, "acct": acct, "convId": str(final_cid), "project": eff_proj})
+                save_sessions_raw(entries)
+                st = load_state()
+                now_ts = int(time.time())
+                if old_unnamed_cid:
+                    st.get("convs", {}).pop(f"{acct}:{old_unnamed_cid}", None)
+                    st.get("acked", {}).pop(f"{acct}:{old_unnamed_cid}", None)
+                st.setdefault("convs", {})[f"{acct}:{final_cid}"] = {
+                    "name": name,
+                    "acct": acct,
+                    "convId": str(final_cid),
+                    "project": eff_proj,
+                    "respId": new_req_id,
+                    "candState": [1],
+                    "stepCount": 0,
+                    "lastStep": "Starting turn…",
+                    "lastChangeTs": now_ts,
+                    "firstSeenTs": now_ts,
+                    "lastPollTs": now_ts,
+                    "errStreak": 0,
+                    "kind": "LIVE",
+                }
+                save_state(st)
+            broadcast_panel_sync({
+                "type": "PROMPT_STARTED",
+                "acct": acct,
+                "convId": str(final_cid),
+                "oldConvId": old_unnamed_cid,
+                "respId": new_req_id,
+                "name": name,
+                "project": eff_proj,
+                "modelAttr": (verify or {}).get("modelAttr"),
+                "thinkingLevel": (verify or {}).get("thinkingLevel"),
+            })
+        elif starting_fresh:
+            _unclaim_slot_if_empty(acct, name)
+        if not ok and "1095" in str((send or {}).get("errSnippet") or ""):
+            rate_limited_accts.add(acct)
+        results.append({
+            "name": name,
+            "acct": acct,
+            "convId": final_cid,
+            "project": eff_proj,
+            "startedFresh": starting_fresh,
+            "ok": ok,
+            "effortVerified": effort_ok,
+            "oldRespId": old_resp_id,
+            "send": send,
+            "verify": verify,
+        })
+        if i + 1 < len(ordered) and stagger_s > 0:
+            next_acct = int(ordered[i + 1][0]["acct"])
+            if next_acct == acct:
+                time.sleep(stagger_s)
+            elif stagger_s > 0.2:
+                time.sleep(min(0.25, stagger_s))
+    return results
+
+
+def backend_claim_and_start(
+    project: str,
+    requests: list[dict[str, Any]],
+    *,
+    stagger_s: float = 1.5,
+    model: str | None = DEFAULT_MODEL,
+    effort: str | None = DEFAULT_EFFORT,
+    max_active_per_acct: int = MAX_WORKERS_PER_ACCOUNT,
+) -> list[dict[str, Any]]:
+    """Atomically claim unnamed ``FREE`` slots for ``project`` and start fresh tagged sessions."""
+    proj = sanitize_project_name(project)
+    if not proj:
+        raise ValueError("claim requires a non-empty --project name")
+    jobs: list[tuple[dict[str, Any], str, str | None, str | None]] = []
+    unfilled: list[dict[str, Any]] = []
+
+    with state_lock():
+        entries = load_sessions_raw()
+        convs = load_state().get("convs", {})
+        active_cnt: dict[int, int] = {}
+        for e in entries:
+            if e.get("convId"):
+                a = int(e["acct"])
+                active_cnt[a] = active_cnt.get(a, 0) + 1
+        used_slots: set[tuple[int, str]] = set()
+
+        def pick_free(want_acct: int | None, want_name: str | None) -> dict[str, Any] | None:
+            cands = []
+            for e in entries:
+                key = (int(e["acct"]), str(e["name"]))
+                if key in used_slots or e.get("project"):
+                    continue
+                if want_name and e["name"] != want_name:
+                    continue
+                if want_acct is not None and int(e["acct"]) != int(want_acct):
+                    continue
+                cid = e.get("convId")
+                if cid:
+                    c = convs.get(f"{e['acct']}:{cid}", {})
+                    if c.get("kind") not in (None, "", "DONE_ACKED", "DONE_WAIT", "IDLE", "FREE"):
+                        continue
+                elif active_cnt.get(int(e["acct"]), 0) >= max_active_per_acct:
+                    continue
+                cands.append((0 if not cid else 1, active_cnt.get(int(e["acct"]), 0), int(e["acct"]), str(e["name"]), e))
+            if not cands:
+                return None
+            cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            chosen = cands[0][4]
+            used_slots.add((int(chosen["acct"]), str(chosen["name"])))
+            if not chosen.get("convId"):
+                active_cnt[int(chosen["acct"])] = active_cnt.get(int(chosen["acct"]), 0) + 1
+            return dict(chosen)
+
+        for idx, req in enumerate(requests):
+            want_acct = int(req["acct"]) if req.get("acct") is not None else None
+            want_name = str(req["name"]) if req.get("name") else None
+            txt = pathlib.Path(req["file"]).read_text() if req.get("file") else str(req.get("text") or "")
+            if not txt.strip():
+                unfilled.append({"index": idx, "ok": False, "error": "empty_prompt"})
+                continue
+            slot = pick_free(want_acct, want_name)
+            if slot is None:
+                unfilled.append({"index": idx, "ok": False, "error": "no_unnamed_free_worker_available", "acct": want_acct, "name": want_name})
+                continue
+            jobs.append((slot, txt, req.get("model", model), req.get("effort", effort)))
+
+    started = (
+        backend_prompt_batch(jobs, stagger_s=stagger_s, model=model, effort=effort, project=proj)
+        if jobs
+        else []
+    )
+    return started + unfilled
+
+
+def backend_approve_batch(
+    targets: list[dict[str, Any]],
+    stagger_s: float = 2.0,
+    return_home: bool = True,
+    model: str | None = DEFAULT_MODEL,
+    effort: str | None = DEFAULT_EFFORT,
+) -> list[dict[str, Any]]:
+    """Approve safe Computer Use confirmation cards via GraphQL while refusing Drive/Workspace connectors."""
+    _ = return_home
+    if not targets:
+        return []
+    gate = check_hub_and_sorry_gate()
+    if not gate.get("ok"):
+        raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
+    ordered = _interleave_by_acct(targets, lambda t: t["acct"])
+    last_acct_ts: dict[int, float] = {}
+    results: list[dict[str, Any]] = []
+    use_model = model or DEFAULT_MODEL
+    use_effort = effort or DEFAULT_EFFORT
+
+    for i, tgt in enumerate(ordered):
+        acct = int(tgt["acct"])
+        cid = tgt["convId"]
+        prev_ts = last_acct_ts.get(acct, 0.0)
+        wait_acct = 2.0 - (time.time() - prev_ts)
+        if prev_ts > 0 and wait_acct > 0:
+            time.sleep(wait_acct)
+
+        pre_scan = backend_scan([tgt], spacing_ms=50)
+        pre_rec = pre_scan[0] if pre_scan else {}
+        old_resp_id = pre_rec.get("respId")
+        if pre_rec.get("candState") == [1]:
+            results.append({"name": tgt["name"], "acct": acct, "convId": cid, "ok": True, "alreadyRunning": True, "respId": old_resp_id})
+            continue
+
+        js = f"""(async () => {{
+{GQL_HELPER_JS}
+  const acct = {acct};
+  const cid = {json.dumps(cid)};
+  const q0 = await gqlExecuteQuery(acct, 'SavedConversationPageQuery', {{ conversationId: 'c_' + cid }});
+  const t0 = q0?.body?.data?.viewer?.conversationTurns?.edges?.[0]?.node || null;
+  let card = null;
+  function findCard(o) {{
+    if (!o || typeof o !== 'object' || card) return;
+    if (o.remyConfirmationCard && (o.remyConfirmationCard.headerText || o.remyConfirmationCard.groupedPrimaryActions)) {{
+      card = o.remyConfirmationCard;
+      return;
+    }}
+    if (Array.isArray(o)) {{ for (const v of o) findCard(v); return; }}
+    for (const v of Object.values(o)) findCard(v);
+  }}
+  findCard(t0?.response);
+  const HANDOFF_RE = /hand\\s+off\\s+tasks\\s+to\\s+gemini/i;
+  const DENY_RE = /connect these google apps|google workspace|google drive|gmail|google calendar|google keep|google tasks|youtube/i;
+  const cardTxt = card ? `${{card.headerText || ''}} ${{card.bodyText || ''}}` : '';
+  let actionQuery = 'Allow';
+  if (card && HANDOFF_RE.test(cardTxt)) {{
+    const allBtns = [
+      ...(card?.groupedSecondaryActions || []),
+      ...(card?.secondaryButtons || []),
+      ...(card?.groupedPrimaryActions || []),
+      ...(card?.primaryButtons || []),
+    ];
+    const noBtn = allBtns.find(a => /no\\s+thank\\s*you|no\\s+thanks|not\\s+now|dismiss/i.test(String(a?.labelText || '')));
+    actionQuery = noBtn?.action?.userQuery
+      ? String(noBtn.action.userQuery)
+      : 'No thank you — decline personal assistant handoff and continue my task.';
+  }} else if (card && DENY_RE.test(cardTxt)) {{
+    return JSON.stringify({{ ok: false, refused: 'google_connector_dialog', cardHeader: card.headerText || '', cardBody: (card.bodyText || '').slice(0, 160) }});
+  }} else {{
+    const primaryList = [...(card?.groupedPrimaryActions || []), ...(card?.primaryButtons || [])];
+    const allowBtn = primaryList.find(a => /allow|confirm|proceed|approve|run/i.test(String(a?.labelText || ''))) || primaryList[0];
+    if (allowBtn?.action?.userQuery) actionQuery = String(allowBtn.action.userQuery);
+  }}
+  const send = await gqlSendTaskTurn({{
+    acct,
+    convId: cid,
+    text: actionQuery,
+    model: {json.dumps(use_model)},
+    effort: {json.dumps(use_effort)},
+    isConfirmation: true,
+  }});
+  let verify = null;
+  if (send.ok) {{
+    await new Promise(r => setTimeout(r, 1500));
+    try {{
+      const q1 = await gqlExecuteQuery(acct, 'SavedConversationPageQuery', {{ conversationId: 'c_' + cid }});
+      const n1 = q1?.body?.data?.viewer?.conversationTurns?.edges?.[0]?.node;
+      const r1 = n1?.response || {{}};
+      verify = {{
+        reqId: n1?.currentTurnIdentifiers?.requestId || null,
+        modelAttr: r1.modelAttributionName || null,
+        modeCategory: r1.resolvedModeCategory || null,
+        thinkingLevel: r1.thinkingLevel || null,
+        finalResponse: r1.finalResponse,
+        failed: r1.responseFailed,
+      }};
+    }} catch (e) {{
+      verify = {{ err: String(e) }};
+    }}
+  }}
+  return JSON.stringify({{ ok: !!send.ok, actionQuery, cardHeader: card?.headerText || null, send, verify }});
+}})()"""
+        try:
+            res = ab_eval(js, timeout=30, retries=0)
+        except Exception as exc:
+            results.append({"name": tgt["name"], "acct": acct, "convId": cid, "ok": False, "error": str(exc)})
+            continue
+        last_acct_ts[acct] = time.time()
+        if not isinstance(res, dict):
+            results.append({"name": tgt["name"], "acct": acct, "convId": cid, "ok": False, "raw": res})
+            continue
+        if res.get("refused"):
+            results.append({"name": tgt["name"], "acct": acct, "convId": cid, **res})
+            continue
+        send = res.get("send") or {}
+        verify = res.get("verify") or {}
+        if send.get("blocked"):
+            results.append({"name": tgt["name"], "acct": acct, "convId": cid, "ok": False, "blocked": send})
+            break
+        new_req_id = verify.get("reqId") or send.get("reqId")
+        ok = bool(send.get("ok") and (new_req_id != old_resp_id or verify.get("finalResponse") is False))
+        if ok:
+            broadcast_panel_sync({
+                "type": "PROMPT_STARTED",
+                "acct": acct,
+                "convId": cid,
+                "respId": new_req_id,
+                "name": tgt["name"],
+                "project": tgt.get("project"),
+                "modelAttr": verify.get("modelAttr"),
+                "thinkingLevel": verify.get("thinkingLevel"),
+            })
+        results.append({
+            "name": tgt["name"],
+            "acct": acct,
+            "convId": cid,
+            "ok": ok,
+            "effortVerified": verify.get("thinkingLevel") == send.get("requestedThinkingLevel"),
+            "actionQuery": res.get("actionQuery"),
+            "cardHeader": res.get("cardHeader"),
+            "send": send,
+            "verify": verify,
+        })
+        if i + 1 < len(ordered):
+            time.sleep(max(1.0, stagger_s))
+    return results
+
+
+def drain_dispatch_queue(
+    dispatch_dir: str,
+    *,
+    default_model: str,
+    default_effort: str,
+    project: str | None = None,
+) -> list[dict[str, Any]]:
+    """Process queued ``ack``/``claim``/``prompts``/``release``/``sync_panel`` JSON files atomically."""
+    if not dispatch_dir:
+        return []
+    qdir = pathlib.Path(dispatch_dir).expanduser()
+    if not qdir.exists():
+        return []
+    done_dir = qdir / "done"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    processed: list[dict[str, Any]] = []
+    for jf in sorted(qdir.glob("*.json")):
+        try:
+            spec = json.loads(jf.read_text())
+        except Exception as exc:
+            print(f"DISPATCH_QUEUE_BAD_JSON file={jf.name}: {exc}", file=sys.stderr, flush=True)
+            continue
+        job_proj = sanitize_project_name(spec.get("project") or project)
+        out: dict[str, Any] = {"file": jf.name, "ts": int(time.time()), "project": job_proj}
+        try:
+            ack_targets = spec.get("ack") or []
+            if ack_targets:
+                targets = [resolve_target(t) for t in ack_targets]
+                if job_proj:
+                    for t in targets:
+                        assert_project_ownership(t, job_proj, allow_claim_unnamed=True)
+                scan = backend_scan(targets, spacing_ms=120)
+                acked = []
+                for r in scan:
+                    if r.get("respId"):
+                        mark_acked(r["acct"], r["convId"], r["respId"], r["name"])
+                        acked.append({"name": r["name"], "respId": r["respId"]})
+                out["acked"] = acked
+            release_targets = spec.get("release") or []
+            if release_targets:
+                targets = [resolve_target(t) for t in release_targets]
+                out["released"] = backend_release_workers(
+                    targets,
+                    project=job_proj,
+                    delete_remote=bool(spec.get("delete_remote", True)),
+                )
+            claim_reqs = spec.get("claim") or []
+            if claim_reqs:
+                if not job_proj:
+                    raise RuntimeError("dispatch queue 'claim' requires 'project' (or watcher --project)")
+                out["claimed"] = backend_claim_and_start(
+                    job_proj,
+                    claim_reqs,
+                    stagger_s=float(spec.get("stagger_s", 1.5)),
+                    model=default_model,
+                    effort=default_effort,
+                    max_active_per_acct=int(spec.get("max_active_per_acct", MAX_WORKERS_PER_ACCOUNT)),
+                )
+            prompts = spec.get("prompts") or []
+            if prompts:
+                jobs = []
+                for entry in prompts:
+                    tgt = resolve_target(entry["target"])
+                    if entry.get("continue"):
+                        text = DEFAULT_CONTINUE_PROMPT
+                    elif entry.get("file"):
+                        text = pathlib.Path(entry["file"]).read_text()
+                    else:
+                        text = str(entry["text"])
+                    jobs.append((tgt, text, entry.get("model", default_model), entry.get("effort", default_effort)))
+                out["prompted"] = backend_prompt_batch(
+                    jobs,
+                    stagger_s=float(spec.get("stagger_s", 1.1)),
+                    model=default_model,
+                    effort=default_effort,
+                    project=job_proj,
+                )
+            if spec.get("sync_panel"):
+                out["sync_panel"] = push_hydrated_state_to_panel(
+                    project=job_proj,
+                    include_free=True,
+                    force_target=(job_proj is None),
+                    replace=(job_proj is None),
+                )
+            out["ok"] = True
+        except Exception as exc:
+            out["ok"] = False
+            out["err"] = str(exc)
+        (done_dir / f"{jf.stem}.result.json").write_text(json.dumps(out, indent=2) + "\n")
+        if jf.exists():
+            jf.replace(done_dir / jf.name)
+        print(
+            f"DISPATCH_QUEUE_DONE file={jf.name} project={job_proj} ok={out.get('ok')} "
+            f"acked={len(out.get('acked') or [])} claimed={len(out.get('claimed') or [])} "
+            f"prompted={len(out.get('prompted') or [])} released={len(out.get('released') or [])}",
+            file=sys.stderr,
+            flush=True,
+        )
+        processed.append(out)
+    return processed
