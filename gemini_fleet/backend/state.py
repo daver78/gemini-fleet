@@ -49,7 +49,10 @@ def load_sessions_raw() -> list[dict[str, Any]]:
         cid = str(raw_cid).replace("c_", "", 1) if raw_cid else None
         name = str(entry.get("name") or (f"u{acct}_{cid[:6]}" if cid else f"u{acct}_slot"))
         proj = sanitize_project_name(entry.get("project")) if cid else None
-        out.append({"name": name, "acct": acct, "convId": cid, "project": proj})
+        rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
+        if cid and entry.get("ephemeralWipe"):
+            rec["ephemeralWipe"] = True
+        out.append(rec)
     return out
 
 
@@ -65,7 +68,10 @@ def save_sessions_raw(entries: list[dict[str, Any]]) -> None:
             continue
         seen_names.add((acct, name))
         proj = sanitize_project_name(e.get("project")) if cid else None
-        cleaned.append({"name": name, "acct": acct, "convId": cid, "project": proj})
+        rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
+        if cid and e.get("ephemeralWipe"):
+            rec["ephemeralWipe"] = True
+        cleaned.append(rec)
     atomic_write_json(SESSIONS_FILE, {"sessions": cleaned})
 
 

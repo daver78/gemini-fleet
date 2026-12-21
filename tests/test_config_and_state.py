@@ -116,6 +116,19 @@ class ConfigAndStateTests(unittest.TestCase):
             self.assertEqual(res["reason"], "ACCOUNT_HAS_ACTIVE_WORKERS")
             mock_new.assert_not_called()
 
+        # Verify save_sessions_raw/load_sessions_raw preserve ephemeralWipe flag on active convIds only.
+        from gemini_fleet.backend import state as backend_state
+        with tempfile.TemporaryDirectory() as td:
+            sf = pathlib.Path(td) / "sessions.json"
+            with mock.patch.object(backend_state, "SESSIONS_FILE", sf):
+                backend_state.save_sessions_raw([
+                    {"name": "u2", "acct": 2, "convId": "deadbeef", "project": "zed", "ephemeralWipe": True},
+                    {"name": "u3", "acct": 3, "convId": None, "project": None, "ephemeralWipe": True},
+                ])
+                loaded = backend_state.load_sessions_raw()
+                self.assertEqual(loaded[0].get("ephemeralWipe"), True)
+                self.assertNotIn("ephemeralWipe", loaded[1])
+
 
 if __name__ == "__main__":
     unittest.main()
