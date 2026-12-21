@@ -58,7 +58,7 @@ python3 "$FLEET_DIR/fleet_resources.py" survey --resolve-colab-emails --push-pan
 | File | Role |
 | :--- | :--- |
 | `fleet_resources.py` → `gemini_fleet/resources/*` | Unified `onboard`, `survey`, `login`, `run-pi`, `run-agy`, multi-lane `dispatch`, and zero-standby `colab` farm CLI. |
-| `gemini_backend.py` → `gemini_fleet/backend/*` | 100% zero-tab multi-project Gemini Web UI controller (`scan`, `quota`, `prompt`, `prompt-batch`, `claim`, `release`, `list-free`, `tag-project`, `approve`, `new-worker`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch --project <proj>`). |
+| `gemini_backend.py` → `gemini_fleet/backend/*` | 100% zero-tab multi-project Gemini Web UI controller (`scan`, `quota`, `prompt`, `prompt-batch`, `claim`, `release [--wipe-if-empty]`, `wipe-vm`, `list-free`, `tag-project`, `approve`, `new-worker`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch --project <proj>`). |
 | `gemini_panel.py` → `gemini_fleet/panel/controller.py` | Single-tab Fleet Control Panel injector (`inject`, `status`, `seed`, `sync-resources`, `eject`). |
 | `panel/{panel.css, src/*.js, build.py}` → `gemini_fleet_panel.js` | Modular CSP-Trusted-Types-safe (`0` `innerHTML`/`eval`) dark telemetry dashboard + deterministic bundler. |
 | `sandbox_mbx_env.sh` | Project-agnostic multi-project shared-VM Mr. Boxington (`mbx` v2.2.0) low-RAM/low-disk/inode-safe build environment. |
@@ -107,11 +107,18 @@ All up to **15** concurrent workers on one Google account (`u/<K>`) share **ONE 
   - Before calling `release` on any worker with leftover builds/worktrees/background jobs, clean its checkout/processes first (never abandon orphaned `c_<deadConvId>` trees or stray daemons).
   - `watch` automatically holds an `Errno 11` account silent so the container recycles, then sends one allowlist-guarded janitor (protecting ALL projects' active `c_<convId>` dirs from `load_sessions_raw()`).
 
-### Multi-`agy`-Instance Cooperative Project Ownership (MANDATORY)
+### Multi-`agy`-Instance Cooperative Project Ownership & Mandatory VM Wipe on Unclaim (MANDATORY)
 
 1. First line of every new/claimed worker's first prompt MUST be `# Project: <projName>` (auto-enforced by `--project <projName>`).
 2. Watchers launched with `--project <projName>` ONLY touch their own project's workers and ONLY claim unnamed `FREE` slots (refusing foreign workers fail-closed with `PROJECT_OWNERSHIP_CONFLICT`).
-3. Release finished workers immediately via `gemini_backend.py --project <proj> release <worker...>` unless you immediately assign a follow-up task reusing its context/build tree — never leave owned workers parked idle!
+3. **Unclaim, Wipe VM Filesystem, & Delete Chats Whenever Not Immediately Reusing a VM (MANDATORY):**
+   - You MUST unclaim/release a worker (and wipe its account VM once no active workers remain on that account) **anytime you are NOT about to immediately schedule additional work on that VM that needs a git checkout, build tree, or worktree still set up on it to speed up launching the next round of work**.
+   - **Never** leave owned workers parked idle, and **never** leave orphaned filesystems, build trees, caches, or conversations behind on unclaimed/FREE account VMs:
+     - **Release + auto-wipe in one command:** `gemini_backend.py --project <proj> release --wipe-if-empty <worker...>` (or `"release": [...], "wipe_if_empty": true` in a `dispatch_<proj>/` JSON file). This deletes the released fleet chats remotely via `useDeleteConversationMutation`, returns slots to unnamed `FREE`, and — if zero active workers across ALL projects remain on that account — spawns a short `ephemeralWipe` task that stops any lingering `vm-disk-watchdog.sh` / `/working_dir` processes, runs `chmod -R u+w`, wipes all files/hidden dirs in `/working_dir` and user-owned `/tmp` (`rm -rf --one-file-system --preserve-root=all`, verifying `du -sh /working_dir == 0`), and finishes with `"The workspace is empty."` (`DONE_EMPTY`).
+     - **Explicit wipe on already-FREE accounts:** `gemini_backend.py --project <proj> wipe-vm <acct...>` (or `"wipe_vm": [<acct>]` in `dispatch_<proj>/`). Refuses fail-closed (`ACCOUNT_HAS_ACTIVE_WORKERS`) if ANY project still has an active worker on that account.
+     - **Automatic deletion of the wipe chat itself:** `gemini_backend.py watch --daemon` automatically calls `backend_release_workers(..., delete_remote=True)` on completed `ephemeralWipe` sessions the instant they reach `DONE_EMPTY`, leaving **zero leftover files AND zero leftover fleet chats** on the unclaimed account!
+     - **Personal chat safety:** NEVER delete non-fleet personal conversations on an account (`release` only deletes tracked fleet `convId`s).
+   - **When holding a warm VM IS justified:** If you ARE immediately scheduling another round on that account that benefits from the warm git checkout, build tree, `mbx` cache, or shared binary, keep the account warm (cleaning only per-task scratch with `mbx_cleanup_after_zip --keep-build` or keeping `/working_dir/.mbx` / shared bin), and run `release --wipe-if-empty` as soon as the final round on that account completes.
 
 ### Authoritative States & Automatic Non-LLM Watch Daemon
 
@@ -119,6 +126,7 @@ All up to **15** concurrent workers on one Google account (`u/<K>`) share **ONE 
 - Approves safe Computer Use `DONE_APPROVAL` cards (refusing Drive/Workspace connectors & declining `"Hand off tasks to Gemini"` with `"No thank you"`).
 - Injects `"Resume / Try again — ..."` into `DONE_RESUME` / failed / empty-zip `DONE_WAIT` turns at `4 Neon High`.
 - Aborts (`NkpXw`) and restarts confirmed `ZOMBIE` turns (`>= 12m` silent, or `>= 5m` at 0 steps).
+- Auto-releases and deletes completed `ephemeralWipe` full-VM wipe conversations as soon as they reach `DONE_EMPTY` (`BACKEND_AUTO_RELEASED_WIPE`).
 - Auto-downloads `DONE+DL` `.zip` archives into `/tmp/fleet_dl_<proj>/harvest_<name>/` and pushes live hydrated state to the Fleet Control Panel (never wiping `WORKING -> UNKNOWN`).
 - Runs a 30s backstop Colab idle reap (`--reap-idle-colab-secs 60`).
 

@@ -120,7 +120,7 @@ When an AI agent invokes the `gemini-fleet` skill for the first time (no `~/.cac
 Multiple independent agent sessions can share one Chrome session and worker pool without ever colliding:
 1. Every newly started/claimed worker prompt begins with `# Project: <projName>` on line 1 (automatically enforced by `--project <projName>`).
 2. Watchers only monitor, approve, resume, abort, download, and release workers owned by their own `--project` (claiming **only** unnamed `FREE` slots).
-3. Finished workers that will not immediately receive a follow-up task are closed via `gemini_backend.py --project <proj> release <worker...>` (`useDeleteConversationMutation`), stripping their project badge and returning them to the unnamed `FREE` pool.
+3. **Mandatory VM Wipe & Chat Deletion on Unclaim:** Anytime you are NOT about to immediately schedule additional work on an account VM that needs its existing git checkout, build tree, or worktree to speed up the next round, you MUST unclaim it cleanly with `gemini_backend.py --project <proj> release --wipe-if-empty <worker...>` (or `wipe-vm <acct...>` on already-FREE accounts). This deletes the finished fleet chats remotely via `useDeleteConversationMutation`, verifies zero active workers from any project remain on that account (fail-closed `ACCOUNT_HAS_ACTIVE_WORKERS`), wipes `/working_dir` and user-owned `/tmp` (`du -sh /working_dir == 0`), and `watch --daemon` automatically deletes the ephemeral wipe chat once it completes (`DONE_EMPTY`) — never touching personal non-fleet conversations.
 4. All shared state files use exclusive POSIX `flock` (`gemini_fleet_state.lock`) and atomic writes; all CDP calls use `gemini_pool.lock`.
 
 ---
@@ -234,7 +234,8 @@ python3 gemini_backend.py quota
 python3 gemini_backend.py --project myproj list-free
 python3 gemini_backend.py --project myproj claim /tmp/jobs.json --model "4 Neon" --effort xhigh
 python3 gemini_backend.py --project myproj watch --daemon --interval 12 --auto-approve --auto-resume --auto-abort-zombies
-python3 gemini_backend.py --project myproj release u0_5 u2_8
+python3 gemini_backend.py --project myproj release --wipe-if-empty u0_5 u2_8
+python3 gemini_backend.py --project myproj wipe-vm 0 2
 
 # Parallel multi-lane batch dispatch (Lane A Web UI + Lane B1 pi -> Lane B2 agy)
 python3 fleet_resources.py dispatch --jobs /tmp/jobs.json --project myproj --dry-run

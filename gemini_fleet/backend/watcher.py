@@ -28,7 +28,7 @@ from .dispatch import (
     build_account_janitor_prompt,
     drain_dispatch_queue,
 )
-from .rpc import backend_abort, backend_download, backend_scan
+from .rpc import backend_abort, backend_download, backend_release_workers, backend_scan
 from .state import (
     load_sessions_raw,
     load_state,
@@ -584,6 +584,31 @@ def cmd_watch(args: argparse.Namespace) -> None:
                         if any(x.get("blocked") for x in resumed_z_log) and not daemon_mode:
                             print(json.dumps({"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "resumed": resumed_z_log}, indent=2), flush=True)
                             return
+
+        # Phase 3b: Auto-release & delete completed ephemeral full-VM wipe conversations
+        ephemeral_cids = {
+            (int(e.get("acct", -1)), str(e.get("convId")))
+            for e in load_sessions_raw()
+            if e.get("ephemeralWipe") and e.get("convId")
+        }
+        if ephemeral_cids:
+            done_wipes = [
+                r for r in enriched
+                if (int(r["acct"]), str(r.get("convId") or "")) in ephemeral_cids
+                and (
+                    r["kind"] == "DONE_EMPTY"
+                    or (r.get("candState") == [2] and "the workspace is empty" in str(r.get("respFull") or r.get("respTail") or "").lower())
+                )
+            ]
+            if done_wipes:
+                rel_wipes = backend_release_workers(done_wipes, project=project, delete_remote=True)
+                released_names = {x["name"] for x in rel_wipes if x.get("ok")}
+                enriched = [r for r in enriched if r["name"] not in released_names]
+                print(
+                    f"BACKEND_AUTO_RELEASED_WIPE project={project or '*'} cycle={cycle} count={len(released_names)} results={json.dumps(rel_wipes)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         # Push updated state to the mounted Fleet Control Panel
         panel_rows = list(enriched) + (free_only if cycle == 1 or cycle % 4 == 1 else [])

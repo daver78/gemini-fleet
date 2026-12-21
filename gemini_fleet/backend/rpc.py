@@ -282,6 +282,7 @@ def backend_release_workers(
                 if int(e["acct"]) == acct and (e["name"] == name or (cid and e.get("convId") == cid)):
                     e["convId"] = None
                     e["project"] = None
+                    e.pop("ephemeralWipe", None)
                     found = True
                     break
             if not found:

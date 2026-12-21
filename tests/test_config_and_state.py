@@ -6,7 +6,10 @@ import pathlib
 import tempfile
 import unittest
 
+from unittest import mock
+
 from gemini_fleet.backend.cli import build_parser as build_backend_parser
+from gemini_fleet.backend.dispatch import backend_wipe_account_vm, build_vm_wipe_prompt
 from gemini_fleet.backend.state import assert_project_ownership
 from gemini_fleet.config import (
     atomic_write_json,
@@ -77,6 +80,13 @@ class ConfigAndStateTests(unittest.TestCase):
         self.assertTrue(args_w.daemon)
         args_w2 = b.parse_args(["watch", "--project", "alpha", "--daemon"])
         self.assertEqual(args_w2.project, "alpha")
+        args_rel = b.parse_args(["--project", "zed", "release", "--wipe-if-empty", "u0", "u2"])
+        self.assertEqual(args_rel.cmd, "release")
+        self.assertTrue(args_rel.wipe_if_empty)
+        self.assertEqual(args_rel.targets, ["u0", "u2"])
+        args_wipe = b.parse_args(["--project", "zed", "wipe-vm", "1", "3"])
+        self.assertEqual(args_wipe.cmd, "wipe-vm")
+        self.assertEqual(args_wipe.accts, [1, 3])
 
         r = build_resources_parser()
         args_ob = r.parse_args(["onboard", "--json"])
@@ -89,6 +99,22 @@ class ConfigAndStateTests(unittest.TestCase):
         args_inj = p.parse_args(["--session", "gemini-pool", "inject", "--seed"])
         self.assertEqual(args_inj.cmd, "inject")
         self.assertTrue(args_inj.seed)
+
+    def test_vm_wipe_prompt_and_active_worker_fail_closed_guard(self) -> None:
+        prompt = build_vm_wipe_prompt(7)
+        self.assertIn("u/7", prompt)
+        self.assertIn("rm -rf --one-file-system --preserve-root=all", prompt)
+        self.assertIn("The workspace is empty.", prompt)
+        self.assertIn("vm-disk-watchdog", prompt)
+
+        foreign_active = [{"name": "u7_1", "acct": 7, "project": "pnp", "convId": "abc123"}]
+        with mock.patch("gemini_fleet.backend.dispatch.load_sessions_raw", return_value=foreign_active), \
+             mock.patch("gemini_fleet.backend.dispatch.backend_new_worker") as mock_new:
+            res = backend_wipe_account_vm(7, project="zed")
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["skipped"])
+            self.assertEqual(res["reason"], "ACCOUNT_HAS_ACTIVE_WORKERS")
+            mock_new.assert_not_called()
 
 
 if __name__ == "__main__":

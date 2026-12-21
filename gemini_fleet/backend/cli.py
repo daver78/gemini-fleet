@@ -21,6 +21,7 @@ from .dispatch import (
     backend_claim_and_start,
     backend_new_worker,
     backend_prompt_batch,
+    backend_wipe_account_vm,
 )
 from .rpc import (
     backend_abort,
@@ -76,7 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rel.add_argument("targets", nargs="+")
     sp_rel.add_argument("--project", default=argparse.SUPPRESS)
     sp_rel.add_argument("--keep-remote", action="store_true", help="Do not call useDeleteConversationMutation remotely.")
+    sp_rel.add_argument("--wipe-if-empty", action="store_true", help="If releasing empties an account VM across all projects, launch an ephemeral full-VM wipe chat (auto-deleted on DONE_EMPTY).")
+    sp_rel.add_argument("--model", default=DEFAULT_MODEL)
+    sp_rel.add_argument("--effort", default=DEFAULT_EFFORT)
     sp_rel.add_argument("--force", action="store_true", help="Bypass project ownership check.")
+
+    sp_wipe = sub.add_parser("wipe-vm", help="Wipe /working_dir and user /tmp on unclaimed account VM(s) with zero active workers, launching an ephemeral wipe chat auto-deleted on DONE_EMPTY.")
+    sp_wipe.add_argument("accts", nargs="+", type=int)
+    sp_wipe.add_argument("--project", default=argparse.SUPPRESS)
+    sp_wipe.add_argument("--model", default=DEFAULT_MODEL)
+    sp_wipe.add_argument("--effort", default=DEFAULT_EFFORT)
+    sp_wipe.add_argument("--force", action="store_true", help="Bypass active-worker safety guard.")
 
     sp_lf = sub.add_parser("list-free", help="List unnamed FREE worker slots available to claim by any coordinator instance.")
     sp_lf.add_argument("--acct", type=int, default=None)
@@ -224,7 +235,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "release":
         targets = [resolve_target(t) for t in args.targets]
-        print(json.dumps(backend_release_workers(targets, project=eff_project, delete_remote=not args.keep_remote, force=args.force), indent=2))
+        rel = backend_release_workers(targets, project=eff_project, delete_remote=not args.keep_remote, force=args.force)
+        if args.wipe_if_empty:
+            if not eff_project:
+                raise SystemExit("release --wipe-if-empty requires --project <projName> (or GEMINI_PROJECT)")
+            rel_accts = sorted({int(t["acct"]) for t in targets})
+            wiped = [
+                backend_wipe_account_vm(a, project=eff_project, model=args.model, effort=args.effort, force=args.force)
+                for a in rel_accts
+            ]
+            print(json.dumps({"released": rel, "wiped_vms": wiped}, indent=2))
+        else:
+            print(json.dumps(rel, indent=2))
+        return 0
+    if args.cmd == "wipe-vm":
+        if not eff_project:
+            raise SystemExit("wipe-vm requires --project <projName> (or GEMINI_PROJECT)")
+        res = [
+            backend_wipe_account_vm(a, project=eff_project, model=args.model, effort=args.effort, force=args.force)
+            for a in args.accts
+        ]
+        print(json.dumps({"wiped_vms": res}, indent=2))
         return 0
     if args.cmd == "list-free":
         free = list_free_slots(acct=args.acct)

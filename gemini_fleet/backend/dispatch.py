@@ -53,6 +53,88 @@ DEFAULT_CONTINUE_PROMPT = os.environ.get(
 )
 
 
+def build_vm_wipe_prompt(acct: int) -> str:
+    """Build a full shared-VM filesystem wipe prompt for an unclaimed account ``acct``.
+
+    Safety: callers MUST verify zero active fleet workers remain across ALL projects on
+    ``acct`` before sending this prompt. The response intentionally ends with
+    ``The workspace is empty.`` so ``watcher.py`` classifies it as ``DONE_EMPTY`` and
+    auto-deletes the ephemeral wipe conversation remotely.
+    """
+    return (
+        f"FULL VM FILESYSTEM WIPE (unclaimed account u/{acct} — zero active workers remain): "
+        "Execute ONE clean shell wipe to reclaim all disk/inodes and leave this VM spotless:\n"
+        "1. Print BEFORE stats: `df -h / /working_dir /tmp && du -sh /working_dir 2>/dev/null || true`\n"
+        "2. Stop any lingering user background disk watchdogs or stray processes whose cwd is inside `/working_dir` "
+        "(NEVER kill PID 1, your own shell, or the sandbox shell daemon): "
+        "`for p in /proc/[0-9]*; do pid=${p##*/}; [ \"$pid\" = 1 ] && continue; [ \"$pid\" = \"$$\" ] && continue; "
+        "cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null || true); cwd=$(readlink -f \"$p/cwd\" 2>/dev/null || true); "
+        "case \"$cmd\" in *vm-disk-watchdog*) kill -TERM \"$pid\" 2>/dev/null || true ;; esac; "
+        "case \"$cwd\" in /working_dir*) kill -TERM \"$pid\" 2>/dev/null || true ;; esac; done; sleep 1`\n"
+        "3. Make everything writable and wipe ALL files and hidden directories under `/working_dir` plus user-owned scratch in `/tmp` "
+        "(literal-path `rm -rf --one-file-system --preserve-root=all`, keeping `/working_dir` itself):\n"
+        "   `chmod -R u+w /working_dir 2>/dev/null || true`\n"
+        "   `find /working_dir -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system --preserve-root=all {} + 2>/dev/null || true`\n"
+        "   `find /tmp -mindepth 1 -maxdepth 1 -user \"$(id -u)\" -exec rm -rf --one-file-system --preserve-root=all {} + 2>/dev/null || true`\n"
+        "4. Print AFTER stats: `df -h / /working_dir /tmp && du -sh /working_dir && ls -la /working_dir`\n"
+        "5. Do NOT create any files or zip archives. End your reply with the exact sentence: `The workspace is empty.`"
+    )
+
+
+def backend_wipe_account_vm(
+    acct: int,
+    *,
+    project: str,
+    model: str | None = DEFAULT_MODEL,
+    effort: str | None = DEFAULT_EFFORT,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Launch an ephemeral full-VM wipe conversation on ``acct`` if no active workers remain.
+
+    Refuses fail-closed (``ACCOUNT_HAS_ACTIVE_WORKERS``) whenever ANY project still holds a
+    tracked active ``convId`` on ``acct`` (unless ``force=True``). Marks the spawned slot with
+    ``ephemeralWipe: True`` so ``watch`` automatically deletes the wipe chat remotely once it
+    reaches ``DONE_EMPTY``.
+    """
+    proj = sanitize_project_name(project)
+    if not proj:
+        raise RuntimeError("backend_wipe_account_vm requires a valid project name")
+    with state_lock():
+        entries = load_sessions_raw()
+        active_on_acct = [
+            {"name": e.get("name"), "project": e.get("project"), "convId": e.get("convId")}
+            for e in entries
+            if int(e.get("acct", -1)) == int(acct) and e.get("convId")
+        ]
+    if active_on_acct and not force:
+        return {
+            "ok": False,
+            "skipped": True,
+            "acct": int(acct),
+            "reason": "ACCOUNT_HAS_ACTIVE_WORKERS",
+            "active": active_on_acct,
+        }
+    res = backend_new_worker(
+        int(acct),
+        build_vm_wipe_prompt(int(acct)),
+        model=model,
+        effort=effort,
+        register=True,
+        force=force,
+        project=proj,
+    )
+    if res.get("ok") and res.get("convId"):
+        with state_lock():
+            entries = load_sessions_raw()
+            for e in entries:
+                if int(e.get("acct", -1)) == int(acct) and e.get("convId") == res.get("convId"):
+                    e["ephemeralWipe"] = True
+                    break
+            save_sessions_raw(entries)
+    res["ephemeralWipe"] = bool(res.get("ok"))
+    return res
+
+
 def build_account_janitor_prompt(acct: int) -> str:
     """Build an allowlist-guarded shared-VM disk & PID janitor prompt protecting ALL active projects on ``acct``."""
     entries = load_sessions_raw()
@@ -735,6 +817,20 @@ def drain_dispatch_queue(
                     targets,
                     project=job_proj,
                     delete_remote=bool(spec.get("delete_remote", True)),
+                )
+                if spec.get("wipe_if_empty") and job_proj:
+                    rel_accts = sorted({int(t["acct"]) for t in targets})
+                    out["wiped_vms"] = [
+                        backend_wipe_account_vm(a, project=job_proj, model=default_model, effort=default_effort)
+                        for a in rel_accts
+                    ]
+            wipe_accts = spec.get("wipe_vm") or []
+            if wipe_accts:
+                if not job_proj:
+                    raise RuntimeError("dispatch queue 'wipe_vm' requires 'project' (or watcher --project)")
+                out.setdefault("wiped_vms", []).extend(
+                    backend_wipe_account_vm(int(a), project=job_proj, model=default_model, effort=default_effort)
+                    for a in wipe_accts
                 )
             claim_reqs = spec.get("claim") or []
             if claim_reqs:
