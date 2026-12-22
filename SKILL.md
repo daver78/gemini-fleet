@@ -73,7 +73,7 @@ python3 "$FLEET_DIR/fleet_resources.py" survey --resolve-colab-emails --push-pan
 
 ### Authoritative Same-Origin Endpoints (`https://gemini.google.com`)
 
-**Never** use multi-tab DOM polling, manual Download/Stop/Try-Again clicking, or tab reloads. One single attached tab (`--session gemini-pool`) drives every `/u/<K>/` account via same-origin `fetch(..., { credentials: "include", redirect: "manual" })`:
+**Never** use multi-tab DOM polling, manual Download/Stop/Try-Again clicking, or tab reloads. One single attached tab (`--session gemini-pool`, stickily pinned with `--pin-tab` + `tab keep live` so it runs 100% in the background without ever needing Chrome focus or drifting when the user opens/closes other tabs) drives every `/u/<K>/` account via same-origin `fetch(..., { credentials: "include", redirect: "manual" })`:
 
 | Operation | Endpoint / RPC | Key Behavior |
 | :--- | :--- | :--- |

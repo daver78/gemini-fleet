@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Any
 
-from ..browser import ab_eval, ab_tab_list, ab_tab_select
+from ..browser import ab_eval, ab_tab_list, ab_tab_pin, ab_tab_select
 from ..config import (
     BROWSER_SESSION,
     PANEL_BUNDLE_FILE,
@@ -149,14 +149,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
         if not matched_sel:
             print(f"No tab matching {want!r} found among {len(tabs)} tabs.", file=sys.stderr)
             return 2
-        ab_tab_select(matched_sel, args.session)
-        try:
-            subprocess.call(
-                ["agent-browser", "--session", args.session, "tab", "keep", "live"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-            )
-        except Exception:
-            pass
+        ab_tab_pin(matched_sel, args.session)
         time.sleep(0.5)
 
     try:
@@ -167,6 +160,19 @@ def cmd_inject(args: argparse.Namespace) -> int:
         if not isinstance(chk, dict) or chk.get("origin") != "https://gemini.google.com":
             print(f"Refusing to inject: attached tab is not on https://gemini.google.com ({chk})", file=sys.stderr)
             return 2
+
+        if not args.target_url:
+            # Stickily pin and keep-live the current Gemini hub tab so user browsing
+            # in other tabs never causes agent-browser to drift off the panel tab.
+            for t in ab_tab_list(args.session):
+                if t.get("active"):
+                    cur_ref = str(t.get("targetId") or t.get("tabId") or "").strip()
+                    if cur_ref:
+                        try:
+                            ab_tab_pin(cur_ref, args.session)
+                        except Exception:
+                            pass
+                    break
 
         if args.seed:
             seed = collect_seed_sessions()

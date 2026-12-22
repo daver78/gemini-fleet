@@ -394,6 +394,36 @@ class ConfigAndStateTests(unittest.TestCase):
         self.assertFalse(gf_watch._is_hard_bot_gate_state({"blocked": "wrong_origin"}))
         self.assertTrue(gf_watch._is_bot_gate_exception(RuntimeError("HTTP_503 mid scan")))
 
+    def test_hub_tab_pinning_and_wrong_origin_auto_rebind(self) -> None:
+        from gemini_fleet import browser as gf_browser
+
+        tabs = [
+            {"tabId": "t1", "targetId": "AAA", "title": "Other", "url": "https://example.com", "keep": "throttled"},
+            {"tabId": "t2", "targetId": "BBB", "title": "Gemini", "url": "https://gemini.google.com/u/0/app", "keep": "throttled"},
+            {"tabId": "t3", "targetId": "CCC", "title": "Zed · Gemini Fleet Control Panel", "url": "https://gemini.google.com/u/0/app", "keep": "live"},
+        ]
+        with mock.patch.object(gf_browser, "ab_tab_list", return_value=tabs):
+            self.assertEqual(gf_browser.find_hub_tab_target(), "CCC")
+
+        # wrong_origin auto-rebinds + pins to the Fleet Control Panel tab once and succeeds
+        eval_seq = iter([
+            {"href": "https://other.example", "origin": "https://other.example", "blocked": "wrong_origin"},
+            {"href": "https://gemini.google.com/u/0/app", "origin": "https://gemini.google.com", "ok": True},
+        ])
+        with mock.patch.object(gf_browser, "ab_eval", side_effect=lambda *a, **k: next(eval_seq)), \
+             mock.patch.object(gf_browser, "find_hub_tab_target", return_value="CCC"), \
+             mock.patch.object(gf_browser, "ab_tab_pin") as mock_pin:
+            res = gf_browser.check_hub_and_sorry_gate(wait_reload_secs=2.0)
+            self.assertTrue(res.get("ok"))
+            mock_pin.assert_called_once_with("CCC", session=gf_browser.BROWSER_SESSION)
+
+        # sorry_page MUST fail closed and NEVER auto-rebind
+        with mock.patch.object(gf_browser, "ab_eval", return_value={"blocked": "sorry_page"}), \
+             mock.patch.object(gf_browser, "ab_tab_pin") as mock_pin2:
+            res2 = gf_browser.check_hub_and_sorry_gate(wait_reload_secs=2.0)
+            self.assertEqual(res2.get("blocked"), "sorry_page")
+            mock_pin2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

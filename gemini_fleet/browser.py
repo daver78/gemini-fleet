@@ -87,23 +87,92 @@ def ab_tab_list(session: str = BROWSER_SESSION) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
-def ab_tab_select(idx_or_id: str, session: str = BROWSER_SESSION) -> None:
-    """Select an existing tab inside the approved ``agent-browser`` session."""
+def ab_tab_select(
+    idx_or_id: str,
+    session: str = BROWSER_SESSION,
+    *,
+    pin: bool = False,
+    keep_live: bool = False,
+) -> None:
+    """Select an existing tab inside the approved ``agent-browser`` session.
+
+    When ``pin=True``, passes ``--pin-tab`` so ``agent-browser`` stays strictly bound to
+    that tab even when the user opens, switches, or closes other browser tabs. When
+    ``keep_live=True``, also runs ``tab keep live`` so Chrome does not throttle timers or
+    background fetches while the tab is unfocused.
+    """
+    cmd = ["agent-browser", "--session", session]
+    if pin:
+        cmd.append("--pin-tab")
+    cmd += ["tab", str(idx_or_id)]
     subprocess.check_call(
-        ["agent-browser", "--session", session, "tab", str(idx_or_id)],
+        cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
         timeout=20,
     )
+    if keep_live:
+        try:
+            subprocess.call(
+                ["agent-browser", "--session", session, "tab", "keep", "live", str(idx_or_id)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+
+def ab_tab_pin(idx_or_id: str, session: str = BROWSER_SESSION) -> None:
+    """Bind, stickily pin (``--pin-tab``), and mark ``keep live`` the Fleet hub tab."""
+    ab_tab_select(idx_or_id, session=session, pin=True, keep_live=True)
+
+
+def find_hub_tab_target(session: str = BROWSER_SESSION) -> str | None:
+    """Find the existing Gemini Fleet Control Panel (or live Gemini hub) tab's target ID."""
+    try:
+        tabs = ab_tab_list(session=session)
+    except Exception:
+        return None
+    best: tuple[int, str] | None = None
+    for t in tabs:
+        url = str(t.get("url") or "")
+        if not url.startswith("https://gemini.google.com"):
+            continue
+        ref = str(t.get("targetId") or t.get("tabId") or "").strip()
+        if not ref:
+            continue
+        title = str(t.get("title") or "")
+        keep = str(t.get("keep") or "")
+        if "Gemini Fleet Control Panel" in title:
+            rank = 3
+        elif keep == "live":
+            rank = 2
+        elif url.rstrip("/") in ("https://gemini.google.com/u/0/app", "https://gemini.google.com/app"):
+            rank = 1
+        else:
+            rank = 0
+        if rank > 0 and (best is None or rank > best[0]):
+            best = (rank, ref)
+    return best[1] if best is not None else None
 
 
 def check_hub_and_sorry_gate(
     wait_reload_secs: float = 15.0,
     *,
     session: str = BROWSER_SESSION,
+    auto_rebind: bool = True,
 ) -> dict[str, Any]:
-    """Wait cleanly if the hub tab is mid-reload; fail closed on ``/sorry`` or wrong origin."""
+    """Wait cleanly if the hub tab is mid-reload; fail closed on ``/sorry`` or wrong origin.
+
+    If ``agent-browser`` drifted onto an unrelated tab (``wrong_origin``) while a pinned/live
+    Gemini Fleet Control Panel tab is still open in the background, ``auto_rebind=True``
+    re-binds and stickily pins (``--pin-tab`` + ``tab keep live``) back to the hub tab once
+    so normal background operation resumes without requiring the user to refocus the tab.
+    Never rebinds past a ``/sorry`` bot gate.
+    """
     deadline = time.time() + wait_reload_secs
+    rebound = False
     js = """(async () => {
       const info = {
         href: location.href,
@@ -125,9 +194,30 @@ def check_hub_and_sorry_gate(
     while True:
         try:
             st = ab_eval(js, session=session, timeout=20)
-            if isinstance(st, dict) and (st.get("ok") or st.get("blocked")):
-                return st
+            if isinstance(st, dict):
+                if st.get("ok"):
+                    return st
+                if st.get("blocked") == "wrong_origin" and auto_rebind and not rebound:
+                    rebound = True
+                    hub_ref = find_hub_tab_target(session=session)
+                    if hub_ref:
+                        try:
+                            ab_tab_pin(hub_ref, session=session)
+                            continue
+                        except Exception:
+                            pass
+                if st.get("blocked"):
+                    return st
         except Exception as exc:
+            if auto_rebind and not rebound and "tab_gone" in str(exc):
+                rebound = True
+                hub_ref = find_hub_tab_target(session=session)
+                if hub_ref:
+                    try:
+                        ab_tab_pin(hub_ref, session=session)
+                        continue
+                    except Exception:
+                        pass
             if time.time() >= deadline:
                 return {"blocked": "eval_error", "err": str(exc)}
         if time.time() >= deadline:
