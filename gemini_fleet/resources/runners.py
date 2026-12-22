@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -37,6 +38,38 @@ from .profiles import (
     record_worker_state,
     resolve_env_gemini_api_key_secret,
 )
+
+
+def _run_pgroup(
+    cmd: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str],
+    timeout_s: int,
+) -> tuple[int, str, str]:
+    """Run ``cmd`` in its own process group and SIGKILL the whole group on timeout (zero orphan zombies)."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
 
 
 def read_prompt(prompt_text: str | None, prompt_file: str | None) -> str:
@@ -95,20 +128,20 @@ def run_pi_session(
         "pid": os.getpid(), "startedTs": int(t0),
     })
     try:
-        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_s)
+        rc, out_txt, err_txt = _run_pgroup(cmd, cwd=cwd, env=env, timeout_s=timeout_s)
         dt = round(time.time() - t0, 2)
-        combined = (r.stderr or "") + "\n" + (r.stdout or "")
-        if r.returncode != 0 and QUOTA_ERR_RE.search(combined):
+        combined = err_txt + "\n" + out_txt
+        if rc != 0 and QUOTA_ERR_RE.search(combined):
             mark_cooldown(svc_key, profile, 1800, combined[-240:])
         record_worker_state(wid, {
-            "kind": "DONE" if r.returncode == 0 else "ERROR",
-            "statusLine": f"Completed in {dt}s · {line_tag}" if r.returncode == 0 else f"Failed (rc={r.returncode}) · {line_tag}",
+            "kind": "DONE" if rc == 0 else "ERROR",
+            "statusLine": f"Completed in {dt}s · {line_tag}" if rc == 0 else f"Failed (rc={rc}) · {line_tag}",
             "durationSec": dt, "pid": None,
         })
         return {
-            "ok": r.returncode == 0, "service": svc_key, "profile": profile,
-            "model": use_model, "rc": r.returncode, "durationSec": dt,
-            "stdoutTail": (r.stdout or "")[-2000:], "stderrTail": (r.stderr or "")[-1000:],
+            "ok": rc == 0, "service": svc_key, "profile": profile,
+            "model": use_model, "rc": rc, "durationSec": dt,
+            "stdoutTail": out_txt[-2000:], "stderrTail": err_txt[-1000:],
         }
     except subprocess.TimeoutExpired:
         record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Timeout after {timeout_s}s", "pid": None})
@@ -157,20 +190,20 @@ def run_agy_session(
         "pid": os.getpid(), "startedTs": int(t0),
     })
     try:
-        r = subprocess.run(cmd, cwd=cwd, env=agy_env(pdir), capture_output=True, text=True, timeout=timeout_s)
+        rc, out_txt, err_txt = _run_pgroup(cmd, cwd=cwd, env=agy_env(pdir), timeout_s=timeout_s)
         dt = round(time.time() - t0, 2)
-        combined = (r.stderr or "") + "\n" + (r.stdout or "")
-        if r.returncode != 0 and QUOTA_ERR_RE.search(combined):
+        combined = err_txt + "\n" + out_txt
+        if rc != 0 and QUOTA_ERR_RE.search(combined):
             mark_cooldown("agy", profile, 3600, combined[-240:])
         record_worker_state(wid, {
-            "kind": "DONE" if r.returncode == 0 else "ERROR",
-            "statusLine": f"Completed in {dt}s · {line_tag}" if r.returncode == 0 else f"Failed (rc={r.returncode}) · {line_tag}",
+            "kind": "DONE" if rc == 0 else "ERROR",
+            "statusLine": f"Completed in {dt}s · {line_tag}" if rc == 0 else f"Failed (rc={rc}) · {line_tag}",
             "durationSec": dt, "pid": None,
         })
         return {
-            "ok": r.returncode == 0, "service": "agy", "profile": profile,
-            "model": use_model, "rc": r.returncode, "durationSec": dt,
-            "stdoutTail": (r.stdout or "")[-2000:], "stderrTail": (r.stderr or "")[-1000:],
+            "ok": rc == 0, "service": "agy", "profile": profile,
+            "model": use_model, "rc": rc, "durationSec": dt,
+            "stdoutTail": out_txt[-2000:], "stderrTail": err_txt[-1000:],
         }
     except subprocess.TimeoutExpired:
         record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Timeout after {timeout_s}s", "pid": None})
