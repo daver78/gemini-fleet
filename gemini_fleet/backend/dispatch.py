@@ -28,7 +28,7 @@ from ..config import (
     webui_launch_lock,
 )
 from ..js_snippets import GQL_HELPER_JS
-from .rpc import backend_delete_conversation, backend_release_workers, backend_scan
+from .rpc import backend_delete_conversation, backend_release_workers, backend_scan, backend_upload_attachment
 from .state import (
     assert_project_ownership,
     load_sessions_raw,
@@ -360,6 +360,7 @@ def drain_webui_launch_queue(
         "name": spec.get("name"),
         "model": spec.get("model") or default_model,
         "effort": spec.get("effort") or default_effort,
+        "attachments": spec.get("attachments") or [],
     }
     res = backend_claim_and_start(
         item_proj,
@@ -416,6 +417,13 @@ def _unclaim_slot_if_empty(acct: int, name: str) -> None:
         save_sessions_raw(entries)
 
 
+def _resolve_attachments_for_acct(acct: int, attachments: list[str] | None) -> list[dict[str, Any]]:
+    """Upload local attachment file path(s) for ``acct`` via Scotty and return GraphQL attachment objects."""
+    if not attachments:
+        return []
+    return [backend_upload_attachment(int(acct), p) for p in attachments]
+
+
 def backend_new_worker(
     acct: int,
     prompt: str,
@@ -425,6 +433,7 @@ def backend_new_worker(
     register: bool = True,
     force: bool = False,
     project: str | None = None,
+    attachments: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a brand-new Task worker via direct GraphQL ``executeSubscription`` (zero tabs/popups)."""
     proj = sanitize_project_name(project) or extract_project_from_text(prompt)
@@ -451,6 +460,7 @@ def backend_new_worker(
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
     reserve_webui_launch_slot(label=f"new-worker:u/{int(acct)}:{reserved_slot_name or 'auto'}")
+    uploaded_attachments = _resolve_attachments_for_acct(int(acct), attachments)
     js = f"""(async () => {{
 {GQL_HELPER_JS}
   const send = await gqlSendTaskTurn({{
@@ -460,6 +470,7 @@ def backend_new_worker(
     model: {json.dumps(model or DEFAULT_MODEL)},
     effort: {json.dumps(effort or DEFAULT_EFFORT)},
     isConfirmation: false,
+    attachments: {json.dumps(uploaded_attachments)},
   }});
   let verify = null;
   if (send.ok && send.convId) {{
@@ -549,7 +560,7 @@ def _is_sorry_or_bot_gate(send: Any) -> bool:
 
 
 def backend_prompt_batch(
-    jobs: list[tuple[dict[str, Any], str]] | list[tuple[dict[str, Any], str, str | None, str | None]],
+    jobs: list[tuple[Any, ...]],
     stagger_s: float = 2.0,
     return_home: bool = True,
     model: str | None = DEFAULT_MODEL,
@@ -568,17 +579,21 @@ def backend_prompt_batch(
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
 
-    normalized: list[tuple[dict[str, Any], str, str | None, str | None]] = [
-        item if len(item) == 4 else (item[0], item[1], model, effort)
-        for item in jobs
-    ]
+    normalized: list[tuple[dict[str, Any], str, str | None, str | None, list[str]]] = []
+    for item in jobs:
+        if len(item) >= 5:
+            normalized.append((item[0], item[1], item[2], item[3], list(item[4] or [])))
+        elif len(item) == 4:
+            normalized.append((item[0], item[1], item[2], item[3], []))
+        else:
+            normalized.append((item[0], item[1], model, effort, []))
     ordered = _interleave_by_acct(normalized, lambda it: it[0]["acct"])
 
     last_acct_ts: dict[int, float] = {}
     rate_limited_accts: set[int] = set()
     results: list[dict[str, Any]] = []
 
-    for i, (tgt, text, j_model, j_effort) in enumerate(ordered):
+    for i, (tgt, text, j_model, j_effort, j_attachments) in enumerate(ordered):
         acct = int(tgt["acct"])
         name = str(tgt["name"])
         if acct in rate_limited_accts:
@@ -647,6 +662,13 @@ def backend_prompt_batch(
         send_cid = None if starting_fresh else cid
         use_model = j_model or model or DEFAULT_MODEL
         use_effort = j_effort or effort or DEFAULT_EFFORT
+        try:
+            uploaded_attachments = _resolve_attachments_for_acct(acct, j_attachments)
+        except Exception as exc:
+            if starting_fresh:
+                _unclaim_slot_if_empty(acct, name)
+            results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "error": str(exc)})
+            continue
         js = f"""(async () => {{
 {GQL_HELPER_JS}
   const send = await gqlSendTaskTurn({{
@@ -656,6 +678,7 @@ def backend_prompt_batch(
     model: {json.dumps(use_model)},
     effort: {json.dumps(use_effort)},
     isConfirmation: false,
+    attachments: {json.dumps(uploaded_attachments)},
   }});
   let verify = null;
   const targetCid = send.convId || {json.dumps(send_cid)};
@@ -838,7 +861,7 @@ def backend_claim_and_start(
             if slot is None:
                 unfilled.append({"index": idx, "ok": False, "error": "no_unnamed_free_worker_available", "acct": want_acct, "name": want_name})
                 continue
-            jobs.append((slot, txt, req.get("model", model), req.get("effort", effort)))
+            jobs.append((slot, txt, req.get("model", model), req.get("effort", effort), req.get("attachments") or []))
 
     started = (
         backend_prompt_batch(jobs, stagger_s=stagger_s, model=model, effort=effort, project=proj)
@@ -1097,7 +1120,7 @@ def drain_dispatch_queue(
                         text = pathlib.Path(entry["file"]).read_text()
                     else:
                         text = str(entry["text"])
-                    jobs.append((tgt, text, entry.get("model", default_model), entry.get("effort", default_effort)))
+                    jobs.append((tgt, text, entry.get("model", default_model), entry.get("effort", default_effort), entry.get("attachments") or []))
                 out["prompted"] = backend_prompt_batch(
                     jobs,
                     stagger_s=float(spec.get("stagger_s", 1.1)),

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import pathlib
 import re
 import time
 import urllib.parse
@@ -12,7 +14,7 @@ from typing import Any
 
 from ..browser import ab_eval, broadcast_panel_sync, check_hub_and_sorry_gate
 from ..config import PANEL_SYNC_CHANNEL, ROSTER_FILE, atomic_write_json, read_json, sanitize_project_name, state_lock
-from ..js_snippets import ACCOUNT_CTX_HELPER_JS, GQL_HELPER_JS
+from ..js_snippets import ACCOUNT_CTX_HELPER_JS, GQL_HELPER_JS, SCOTTY_UPLOAD_HELPER_JS
 from .state import (
     assert_project_ownership,
     load_sessions_raw,
@@ -500,3 +502,118 @@ def backend_audit_effort(items: list[dict[str, Any]] | None = None) -> list[dict
 }})()"""
     res = ab_eval(js, timeout=60)
     return res if isinstance(res, list) else [{"raw": res}]
+
+
+_ATTACHMENT_BLOB_CACHE: dict[tuple[int, str, str], dict[str, Any]] = {}
+
+_CODE_EXTS = frozenset({
+    ".c", ".cc", ".cpp", ".cs", ".diff", ".go", ".h", ".hpp", ".java", ".js",
+    ".jsx", ".kt", ".lua", ".patch", ".py", ".rb", ".rs", ".sh", ".sql",
+    ".swift", ".toml", ".ts", ".tsx", ".yaml", ".yml", ".zed", ".zsh",
+})
+
+
+def infer_attachment_mime_and_type(path: str | pathlib.Path) -> tuple[str, str]:
+    """Return ``(mimeType, GraphQL fileType enum)`` for a local prompt attachment path."""
+    ext = pathlib.Path(path).suffix.lower()
+    if ext == ".zip":
+        return ("application/zip", "FILE_TYPE_ZIP")
+    if ext == ".json":
+        return ("application/json", "FILE_TYPE_JSON")
+    if ext == ".pdf":
+        return ("application/pdf", "FILE_TYPE_PDF")
+    if ext == ".png":
+        return ("image/png", "FILE_TYPE_IMAGE")
+    if ext in (".jpg", ".jpeg"):
+        return ("image/jpeg", "FILE_TYPE_IMAGE")
+    if ext == ".webp":
+        return ("image/webp", "FILE_TYPE_IMAGE")
+    if ext in (".txt", ".md", ".csv", ".log"):
+        return ("text/plain", "FILE_TYPE_TEXT")
+    if ext in _CODE_EXTS:
+        return ("text/plain", "FILE_TYPE_CODE")
+    return ("application/octet-stream", "FILE_TYPE_UNKNOWN")
+
+
+def backend_upload_attachment(
+    acct: int,
+    file_path: str | pathlib.Path,
+    *,
+    chunk_bytes: int = 2 * 1024 * 1024,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Upload a local file via Gemini's Scotty resumable upload protocol and return its GraphQL attachment spec.
+
+    Streams in ``chunk_bytes`` chunks (default 2 MiB) so large archives (e.g. a 18 MiB static
+    ``zedc.xz.zip``) upload smoothly without exceeding ``ab_eval`` payload limits. Note that
+    Gemini Web accepts ``.zip`` (``FILE_TYPE_ZIP``) natively while rejecting unknown binary
+    extensions (``FILE_TYPE_UNKNOWN``), so binary payloads like ``zedc.xz`` should be wrapped
+    in a store-mode ``.zip`` archive (``zip -0 zedc.xz.zip zedc.xz``).
+    """
+    p = pathlib.Path(file_path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Attachment file not found: {p}")
+    raw = p.read_bytes()
+    total_bytes = len(raw)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    file_name = p.name
+    mime_type, file_type = infer_attachment_mime_and_type(p)
+    cache_key = (int(acct), sha256, file_name)
+    if use_cache and cache_key in _ATTACHMENT_BLOB_CACHE:
+        return dict(_ATTACHMENT_BLOB_CACHE[cache_key])
+
+    gate = check_hub_and_sorry_gate()
+    if not gate.get("ok"):
+        raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
+
+    start_js = f"""(async () => {{
+{SCOTTY_UPLOAD_HELPER_JS}
+  return JSON.stringify(await scottyStartSession({{
+    acct: {int(acct)},
+    totalBytes: {total_bytes},
+    mimeType: {json.dumps(mime_type)},
+  }}));
+}})()"""
+    start_res = ab_eval(start_js, timeout=30, retries=0)
+    if not isinstance(start_res, dict) or not start_res.get("ok") or not start_res.get("sessionUrl"):
+        raise RuntimeError(f"SCOTTY_START_FAILED (u/{acct} {file_name}): {start_res}")
+    session_url = str(start_res["sessionUrl"])
+
+    step = max(65536, int(chunk_bytes))
+    offset = 0
+    blob_id: str | None = None
+    while True:
+        chunk = raw[offset : offset + step]
+        is_final = (offset + len(chunk)) >= total_bytes
+        b64_chunk = base64.b64encode(chunk).decode("ascii")
+        chunk_js = f"""(async () => {{
+{SCOTTY_UPLOAD_HELPER_JS}
+  return JSON.stringify(await scottyUploadChunk({{
+    sessionUrl: {json.dumps(session_url)},
+    offset: {offset},
+    b64Chunk: {json.dumps(b64_chunk)},
+    isFinal: {'true' if is_final else 'false'},
+  }}));
+}})()"""
+        cres = ab_eval(chunk_js, timeout=60, retries=0)
+        if not isinstance(cres, dict) or not cres.get("ok"):
+            raise RuntimeError(f"SCOTTY_CHUNK_FAILED (u/{acct} {file_name} offset={offset}): {cres}")
+        offset += len(chunk)
+        if is_final:
+            blob_id = cres.get("blobId")
+            break
+
+    if not blob_id:
+        raise RuntimeError(f"SCOTTY_MISSING_BLOB_ID (u/{acct} {file_name})")
+
+    attachment = {
+        "name": file_name,
+        "blob": {
+            "fileType": file_type,
+            "mimeType": mime_type,
+            "blobId": str(blob_id),
+        },
+    }
+    if use_cache:
+        _ATTACHMENT_BLOB_CACHE[cache_key] = dict(attachment)
+    return attachment

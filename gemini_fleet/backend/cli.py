@@ -35,6 +35,7 @@ from .rpc import (
     backend_quota,
     backend_release_workers,
     backend_scan,
+    backend_upload_attachment,
 )
 from .state import (
     assert_project_ownership,
@@ -122,12 +123,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pr.add_argument("target")
     sp_pr.add_argument("text", nargs="?", default=None)
     sp_pr.add_argument("--file", dest="prompt_file", default=None)
+    sp_pr.add_argument("--attach", dest="attachments", action="append", default=[], help="Attach local file(s) via Scotty upload (repeatable; use .zip for binary payloads).")
     sp_pr.add_argument("--continue", dest="use_continue", action="store_true")
     sp_pr.add_argument("--no-return-home", action="store_true")
     sp_pr.add_argument("--project", default=argparse.SUPPRESS)
     sp_pr.add_argument("--force", action="store_true")
     sp_pr.add_argument("--model", default=DEFAULT_MODEL)
     sp_pr.add_argument("--effort", default=DEFAULT_EFFORT)
+
+    sp_up = sub.add_parser("upload", help="Upload a local file via Gemini's Scotty resumable upload protocol and print its GraphQL attachment object.")
+    sp_up.add_argument("acct", type=int)
+    sp_up.add_argument("file_path")
+    sp_up.add_argument("--no-cache", action="store_true")
 
     sp_pb = sub.add_parser("prompt-batch", help="Submit prompts to multiple targets from a JSON list.")
     sp_pb.add_argument("jobs_json", help="Path to JSON file listing [{target, text|file|continue, model?, effort?}]")
@@ -151,6 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_nw.add_argument("acct", type=int)
     sp_nw.add_argument("text", nargs="?", default=None)
     sp_nw.add_argument("--file", dest="prompt_file", default=None)
+    sp_nw.add_argument("--attach", dest="attachments", action="append", default=[], help="Attach local file(s) via Scotty upload (repeatable; use .zip for binary payloads).")
     sp_nw.add_argument("--name", default=None)
     sp_nw.add_argument("--project", default=argparse.SUPPRESS)
     sp_nw.add_argument("--model", default=DEFAULT_MODEL)
@@ -299,11 +307,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "quota":
         print(json.dumps(backend_quota(args.accts or None), indent=2))
         return 0
+    if args.cmd == "upload":
+        print(json.dumps(backend_upload_attachment(args.acct, args.file_path, use_cache=not args.no_cache), indent=2))
+        return 0
     if args.cmd == "prompt":
         tgt = resolve_target(args.target)
         text = _read_cli_prompt(args.text, args.prompt_file, args.use_continue)
         print(json.dumps(backend_prompt_batch(
-            [(tgt, text, args.model, args.effort)], return_home=not args.no_return_home, model=args.model, effort=args.effort, project=eff_project, force=args.force,
+            [(tgt, text, args.model, args.effort, args.attachments)], return_home=not args.no_return_home, model=args.model, effort=args.effort, project=eff_project, force=args.force,
         ), indent=2))
         return 0
     if args.cmd == "prompt-batch":
@@ -312,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         for entry in spec:
             tgt = resolve_target(entry["target"])
             text = DEFAULT_CONTINUE_PROMPT if entry.get("continue") else (pathlib.Path(entry["file"]).read_text() if entry.get("file") else str(entry["text"]))
-            jobs.append((tgt, text, entry.get("model", args.model), entry.get("effort", args.effort)))
+            jobs.append((tgt, text, entry.get("model", args.model), entry.get("effort", args.effort), entry.get("attachments") or []))
         print(json.dumps(backend_prompt_batch(jobs, stagger_s=args.stagger_s, model=args.model, effort=args.effort, project=eff_project, force=args.force), indent=2))
         return 0
     if args.cmd == "approve":
@@ -338,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         txt = pathlib.Path(args.prompt_file).read_text() if args.prompt_file else str(args.text or "")
         if not txt.strip():
             raise SystemExit("Provide prompt text or --file")
-        print(json.dumps(backend_new_worker(args.acct, txt, name=args.name, model=args.model, effort=args.effort, register=not args.no_register, force=args.force, project=eff_project), indent=2))
+        print(json.dumps(backend_new_worker(args.acct, txt, name=args.name, model=args.model, effort=args.effort, register=not args.no_register, force=args.force, project=eff_project, attachments=args.attachments), indent=2))
         return 0
     if args.cmd == "watch":
         args.project = eff_project

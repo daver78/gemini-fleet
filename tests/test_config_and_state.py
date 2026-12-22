@@ -101,6 +101,14 @@ class ConfigAndStateTests(unittest.TestCase):
         args_qs = b.parse_args(["--project", "zed", "queue-status", "--drain-one"])
         self.assertEqual(args_qs.cmd, "queue-status")
         self.assertTrue(args_qs.drain_one)
+        args_pr = b.parse_args(["--project", "zed", "prompt", "u0", "hello", "--attach", "a.zip", "--attach", "b.txt"])
+        self.assertEqual(args_pr.attachments, ["a.zip", "b.txt"])
+        args_nw = b.parse_args(["--project", "zed", "new-worker", "0", "hi", "--attach", "zedc.xz.zip"])
+        self.assertEqual(args_nw.attachments, ["zedc.xz.zip"])
+        args_up = b.parse_args(["upload", "2", "zedc.xz.zip"])
+        self.assertEqual(args_up.cmd, "upload")
+        self.assertEqual(args_up.acct, 2)
+        self.assertEqual(args_up.file_path, "zedc.xz.zip")
 
         r = build_resources_parser()
         args_ob = r.parse_args(["onboard", "--json"])
@@ -204,6 +212,45 @@ class ConfigAndStateTests(unittest.TestCase):
                     self.assertEqual(d_go["launched"], 1)
                     self.assertEqual(d_go["pending"], 1)
                     m_claim.assert_called_once()
+
+    def test_scotty_attachment_upload_chunking_and_cache(self) -> None:
+        from gemini_fleet.backend import rpc as gf_rpc
+
+        self.assertEqual(gf_rpc.infer_attachment_mime_and_type("zedc.xz.zip"), ("application/zip", "FILE_TYPE_ZIP"))
+        self.assertEqual(gf_rpc.infer_attachment_mime_and_type("patch.zed"), ("text/plain", "FILE_TYPE_CODE"))
+        self.assertEqual(gf_rpc.infer_attachment_mime_and_type("notes.md"), ("text/plain", "FILE_TYPE_TEXT"))
+        self.assertEqual(gf_rpc.infer_attachment_mime_and_type("blob.bin"), ("application/octet-stream", "FILE_TYPE_UNKNOWN"))
+
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "zedc.xz.zip"
+            f.write_bytes(b"Z" * 150000)
+            calls: list[str] = []
+
+            def fake_eval(js: str, timeout: int = 30, retries: int = 0):
+                calls.append(js)
+                if "await scottyStartSession(" in js:
+                    return {"ok": True, "status": 200, "sessionUrl": "https://push.clients6.google.com/upload/?upload_id=abc"}
+                is_final = "isFinal: true" in js
+                return {"ok": True, "status": 200, "uploadStatus": "final" if is_final else "active", "blobId": "blob_xyz123" if is_final else None}
+
+            gf_rpc._ATTACHMENT_BLOB_CACHE.clear()
+            with mock.patch.object(gf_rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+                 mock.patch.object(gf_rpc, "ab_eval", side_effect=fake_eval):
+                att1 = gf_rpc.backend_upload_attachment(2, f, chunk_bytes=65536)
+                self.assertEqual(att1, {
+                    "name": "zedc.xz.zip",
+                    "blob": {
+                        "fileType": "FILE_TYPE_ZIP",
+                        "mimeType": "application/zip",
+                        "blobId": "blob_xyz123",
+                    },
+                })
+                # 1 start + 3 chunks (65536 + 65536 + 18928) = 4 evals
+                self.assertEqual(len(calls), 4)
+                # Second call for same (acct, sha256, name) hits cache (0 extra evals)
+                att2 = gf_rpc.backend_upload_attachment(2, f, chunk_bytes=65536)
+                self.assertEqual(att2, att1)
+                self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":

@@ -209,11 +209,15 @@ GQL_HELPER_JS = r"""
     for (const b of out) bin += String.fromCharCode(b);
     return btoa(bin).replace(/=+$/, '');
   }
-  async function gqlSendTaskTurn({ acct, convId, text, model, effort, isConfirmation }) {
+  async function gqlSendTaskTurn({ acct, convId, text, model, effort, isConfirmation, attachments }) {
     const cfg = resolveModelAndEffort(model, effort);
     let sig = getGqlSig('graphqlSubscriptionChatTransportSubscription');
     let xsrf = await getGqlXsrf(acct, false);
     const metaBin = encodeBardAppMetadataBin(cfg.modeCategoryEnum, cfg.thinkingLevelEnum);
+    const queryObj = { text };
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      queryObj.attachments = attachments;
+    }
     const reqObj = {
       interfaceLocale: { languageCode: 'en' },
       enableTokenStreaming: true,
@@ -231,7 +235,7 @@ GQL_HELPER_JS = r"""
       isFirstRequestAfterManualPickerOverride: true,
       userSelectedFeatureMode: 'FEATURE_MODE_REMY',
       isAgentChat: true,
-      query: { text },
+      query: queryObj,
     };
     if (convId) {
       reqObj.conversationContinuationIdentifiers = { conversationId: convId.startsWith('c_') ? convId : ('c_' + convId) };
@@ -417,5 +421,104 @@ ACCOUNT_CTX_HELPER_JS = r"""
       }
     }
     return { status: res.status, parsed, rawLen: res.text.length, err: res.status >= 400 ? `http_${res.status}` : null };
+  }
+"""
+
+SCOTTY_UPLOAD_HELPER_JS = r"""
+  window.__zedScottyCfg = window.__zedScottyCfg || {};
+  async function getScottyConfig(acct, force = false) {
+    const cached = window.__zedScottyCfg[acct];
+    if (!force && cached?.feed && (Date.now() - cached.ts) < 3600000) return cached;
+    let feed = null, privacyContext = null, uploadUrl = null;
+    if (acct === 0 && !force && window.WIZ_global_data?.qKIAYe) {
+      feed = window.WIZ_global_data.qKIAYe;
+      privacyContext = window.WIZ_global_data.Ylro7b || '';
+      uploadUrl = window.WIZ_global_data.h1eoVe || 'https://push.clients6.google.com/upload/';
+    } else {
+      const resp = await fetch(`/u/${acct}/app`, {
+        credentials: 'include',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12000),
+      });
+      if (resp.type === 'opaqueredirect') throw new Error('SORRY_REDIRECT');
+      const html = await resp.text();
+      const mFeed = html.match(/"qKIAYe":"([^"]+)"/);
+      const mPctx = html.match(/"Ylro7b":"([^"]+)"/);
+      const mUrl = html.match(/"h1eoVe":"([^"]+)"/);
+      feed = mFeed ? mFeed[1] : (window.WIZ_global_data?.qKIAYe || null);
+      privacyContext = mPctx ? mPctx[1] : (window.WIZ_global_data?.Ylro7b || '');
+      uploadUrl = mUrl ? mUrl[1].replace(/\\u002F/gi, '/') : 'https://push.clients6.google.com/upload/';
+    }
+    if (!feed) throw new Error(`missing_scotty_feed_u${acct}`);
+    if (!/^https:\/\//i.test(uploadUrl)) uploadUrl = 'https://push.clients6.google.com/upload/';
+    if (acct > 0 && !/[?&]authuser=/i.test(uploadUrl)) {
+      uploadUrl += (uploadUrl.includes('?') ? '&' : '?') + `authuser=${acct}`;
+    }
+    const cfg = { acct, feed, privacyContext, tenant: 'bard-storage', uploadUrl, ts: Date.now() };
+    window.__zedScottyCfg[acct] = cfg;
+    return cfg;
+  }
+
+  async function scottyStartSession({ acct, totalBytes, mimeType }) {
+    const cfg = await getScottyConfig(acct, false);
+    const headers = {
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Header-Content-Length': String(totalBytes),
+      'X-Goog-Upload-Header-Content-Type': mimeType || 'application/octet-stream',
+      'Push-ID': cfg.feed,
+      'X-Tenant-Id': cfg.tenant,
+    };
+    if (cfg.privacyContext) headers['X-Client-Pctx'] = cfg.privacyContext;
+    const resp = await fetch(cfg.uploadUrl, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, body: (await resp.text()).slice(0, 400) };
+    }
+    const sessionUrl = resp.headers.get('X-Goog-Upload-URL') || resp.headers.get('Location') || cfg.uploadUrl;
+    return { ok: true, status: resp.status, sessionUrl };
+  }
+
+  async function scottyUploadChunk({ sessionUrl, offset, b64Chunk, isFinal }) {
+    const bin = atob(b64Chunk);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const resp = await fetch(sessionUrl, {
+      method: 'POST',
+      headers: {
+        'X-Goog-Upload-Command': isFinal ? 'upload, finalize' : 'upload',
+        'X-Goog-Upload-Offset': String(offset),
+      },
+      body: bytes,
+      credentials: 'include',
+      signal: AbortSignal.timeout(45000),
+    });
+    const txt = await resp.text();
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, body: txt.slice(0, 400) };
+    }
+    let blobId = resp.headers.get('X-Goog-Upload-Header-Blob-Id')
+      || resp.headers.get('X-Goog-Upload-Header-Scotty-Blob-Id')
+      || null;
+    if (!blobId && isFinal) {
+      try {
+        const j = JSON.parse(txt);
+        blobId = j.blobId || j.scottyBlobId || j.blob_ref || j.blobRef || j.id || null;
+      } catch (_) {
+        const trimmed = txt.trim();
+        if (trimmed && !trimmed.startsWith('<')) blobId = trimmed;
+      }
+    }
+    return {
+      ok: true,
+      status: resp.status,
+      uploadStatus: resp.headers.get('X-Goog-Upload-Status') || null,
+      blobId,
+      bodyPreview: txt.slice(0, 200),
+    };
   }
 """
