@@ -313,6 +313,18 @@ def backend_new_worker(
     }
 
 
+def _is_sorry_or_bot_gate(send: Any) -> bool:
+    """Return True if a GraphQL send response indicates a Google Sorry / CAPTCHA / 429 anti-bot gate."""
+    if not isinstance(send, dict):
+        return False
+    if send.get("blocked") or send.get("status") == 429:
+        return True
+    err = str(send.get("errSnippet") or send.get("err") or "").lower()
+    if "<title>sorry" in err or "unusual traffic" in err or "/sorry/index" in err:
+        return True
+    return False
+
+
 def backend_prompt_batch(
     jobs: list[tuple[dict[str, Any], str]] | list[tuple[dict[str, Any], str, str | None, str | None]],
     stagger_s: float = 2.0,
@@ -451,7 +463,7 @@ def backend_prompt_batch(
         last_acct_ts[acct] = time.time()
         send = res.get("send") if isinstance(res, dict) else {}
         verify = res.get("verify") if isinstance(res, dict) else {}
-        if isinstance(send, dict) and send.get("blocked"):
+        if _is_sorry_or_bot_gate(send):
             if starting_fresh:
                 _unclaim_slot_if_empty(acct, name)
             results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "blocked": send})
@@ -739,7 +751,7 @@ def backend_approve_batch(
             continue
         send = res.get("send") or {}
         verify = res.get("verify") or {}
-        if send.get("blocked"):
+        if _is_sorry_or_bot_gate(send):
             results.append({"name": tgt["name"], "acct": acct, "convId": cid, "ok": False, "blocked": send})
             break
         new_req_id = verify.get("reqId") or send.get("reqId")

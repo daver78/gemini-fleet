@@ -440,10 +440,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if not isinstance(exc, subprocess.TimeoutExpired) and ("HUB_GATE_BLOCKED" in msg or "SORRY_REDIRECT" in msg):
                 ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "error": msg}
                 print(json.dumps(ev, indent=2), flush=True)
+                print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} reason={msg}", file=sys.stderr, flush=True)
                 _append_event(events_jsonl, ev)
-                if daemon_mode:
-                    time.sleep(30.0)
-                    continue
                 return
             print(f"BACKEND_SCAN_ERR project={project or '*'} cycle={cycle}: {exc}", file=sys.stderr, flush=True)
             time.sleep(args.interval if daemon_mode else min(args.interval, max(1.0, deadline - time.time())))
@@ -479,8 +477,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 elif "1095" in str((ap.get("send") or {}).get("errSnippet") or ""):
                     acct_backoff_until[int(ap.get("acct", -1))] = time.time() + 30.0
             print(f"BACKEND_AUTO_APPROVED project={project or '*'} cycle={cycle} count={len(auto_approved_log)} pending={len(approvals)-len(picked_ap)} results={json.dumps(auto_approved_log)}", file=sys.stderr, flush=True)
-            if any(x.get("blocked") for x in auto_approved_log) and not daemon_mode:
-                print(json.dumps({"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "approved": auto_approved_log}, indent=2), flush=True)
+            if any(x.get("blocked") for x in auto_approved_log):
+                ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "approved": auto_approved_log}
+                print(json.dumps(ev, indent=2), flush=True)
+                print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=approve", file=sys.stderr, flush=True)
+                _append_event(events_jsonl, ev)
                 return
 
         # Phase 2: Instant programmatic resumes for paused/failed/empty-zip turns
@@ -535,8 +536,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     r["lastStep"] = f"Quota 1095 on u/{r['acct']} (auto-retry in {rem}s)"
                     r["quota1095Until"] = int(until)
             print(f"BACKEND_AUTO_RESUMED project={project or '*'} cycle={cycle} count={len(auto_resumed_log)} pending={pending_same_acct_resumes} results={json.dumps(auto_resumed_log)}", file=sys.stderr, flush=True)
-            if any(x.get("blocked") for x in auto_resumed_log) and not daemon_mode:
-                print(json.dumps({"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "resumed": auto_resumed_log}, indent=2), flush=True)
+            if any(x.get("blocked") for x in auto_resumed_log):
+                ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "resumed": auto_resumed_log}
+                print(json.dumps(ev, indent=2), flush=True)
+                print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=resume", file=sys.stderr, flush=True)
+                _append_event(events_jsonl, ev)
                 return
 
         # Phase 3: Zombie abort + restart
