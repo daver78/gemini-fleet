@@ -9,7 +9,15 @@ import unittest
 from unittest import mock
 
 from gemini_fleet.backend.cli import build_parser as build_backend_parser
-from gemini_fleet.backend.dispatch import backend_wipe_account_vm, build_vm_wipe_prompt
+from gemini_fleet.backend.dispatch import (
+    backend_wipe_account_vm,
+    build_vm_wipe_prompt,
+    drain_webui_launch_queue,
+    enqueue_webui_launch,
+    list_queued_webui_launches,
+    peek_webui_launch_pacer,
+    reserve_webui_launch_slot,
+)
 from gemini_fleet.backend.state import assert_project_ownership
 from gemini_fleet.config import (
     atomic_write_json,
@@ -87,6 +95,12 @@ class ConfigAndStateTests(unittest.TestCase):
         args_wipe = b.parse_args(["--project", "zed", "wipe-vm", "1", "3"])
         self.assertEqual(args_wipe.cmd, "wipe-vm")
         self.assertEqual(args_wipe.accts, [1, 3])
+        args_ql = b.parse_args(["--project", "zed", "queue-launch", "jobs.json"])
+        self.assertEqual(args_ql.cmd, "queue-launch")
+        self.assertEqual(args_ql.jobs_json, "jobs.json")
+        args_qs = b.parse_args(["--project", "zed", "queue-status", "--drain-one"])
+        self.assertEqual(args_qs.cmd, "queue-status")
+        self.assertTrue(args_qs.drain_one)
 
         r = build_resources_parser()
         args_ob = r.parse_args(["onboard", "--json"])
@@ -128,6 +142,68 @@ class ConfigAndStateTests(unittest.TestCase):
                 loaded = backend_state.load_sessions_raw()
                 self.assertEqual(loaded[0].get("ephemeralWipe"), True)
                 self.assertNotIn("ephemeralWipe", loaded[1])
+
+    def test_webui_launch_pacer_enforces_random_60_to_120s_interval_and_queue(self) -> None:
+        from gemini_fleet import config as gf_cfg
+        from gemini_fleet.backend import dispatch as gf_disp
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            pacer_file = tdp / "webui_launch_pacer.json"
+            lock_file = tdp / "webui_launch_pacer.lock"
+            qdir = tdp / "webui_launch_queue"
+            clock = [1000.0]
+            sleeps: list[float] = []
+            gaps = iter([73.5, 114.2, 62.0])
+
+            def fake_now() -> float:
+                return clock[0]
+
+            def fake_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                clock[0] += sec
+
+            def fake_rand(lo: float, hi: float) -> float:
+                self.assertGreaterEqual(lo, 60.0)
+                self.assertLessEqual(hi, 120.0)
+                return next(gaps)
+
+            with mock.patch.object(gf_disp, "WEBUI_LAUNCH_PACER_FILE", pacer_file), \
+                 mock.patch.object(gf_cfg, "WEBUI_LAUNCH_LOCK_FILE", lock_file), \
+                 mock.patch.object(gf_disp, "webui_launch_lock", side_effect=lambda: gf_cfg.FileLock(lock_file)):
+                s1 = reserve_webui_launch_slot(sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="job1")
+                self.assertEqual(s1["waitedSecs"], 0.0)
+                self.assertEqual(s1["nextGapSecs"], 73.5)
+                self.assertEqual(sleeps, [])
+
+                # Second immediate launch must wait the full random 73.5s interval (>= 60s, <= 120s)
+                clock[0] = 1010.0
+                s2 = reserve_webui_launch_slot(sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="job2")
+                self.assertAlmostEqual(s2["waitedSecs"], 63.5, places=2)
+                self.assertAlmostEqual(sleeps[0], 63.5, places=2)
+                self.assertEqual(s2["nextGapSecs"], 114.2)
+
+                # Non-blocking queue: enqueue 2 jobs, verify drain waits while timer is active
+                queued = enqueue_webui_launch("zed", [{"text": "Task A"}, {"text": "Task B"}], queue_dir=qdir)
+                self.assertEqual(len(queued), 2)
+                self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+
+                p_busy = peek_webui_launch_pacer(now_fn=fake_now)
+                self.assertFalse(p_busy["ready"])
+                self.assertGreater(p_busy["waitSecs"], 100.0)
+
+                with mock.patch.object(gf_disp, "backend_claim_and_start", return_value=[{"ok": True, "name": "u0"}]) as m_claim:
+                    d_wait = drain_webui_launch_queue(project="zed", queue_dir=qdir, now_fn=fake_now)
+                    self.assertEqual(d_wait["launched"], 0)
+                    self.assertEqual(d_wait["pending"], 2)
+                    m_claim.assert_not_called()
+
+                    # Advance past random 114.2s timer -> drains AT MOST ONE session
+                    clock[0] = s2["nextAllowedTs"] + 1.0
+                    d_go = drain_webui_launch_queue(project="zed", queue_dir=qdir, now_fn=fake_now)
+                    self.assertEqual(d_go["launched"], 1)
+                    self.assertEqual(d_go["pending"], 1)
+                    m_claim.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import random
 import sys
 import time
 from typing import Any
@@ -14,10 +15,17 @@ from ..config import (
     DEFAULT_EFFORT,
     DEFAULT_MODEL,
     MAX_WORKERS_PER_ACCOUNT,
+    WEBUI_LAUNCH_MAX_INTERVAL_SECS,
+    WEBUI_LAUNCH_MIN_INTERVAL_SECS,
+    WEBUI_LAUNCH_PACER_FILE,
+    WEBUI_LAUNCH_QUEUE_DIR,
+    atomic_write_json,
     ensure_project_header,
     extract_project_from_text,
+    read_json,
     sanitize_project_name,
     state_lock,
+    webui_launch_lock,
 )
 from ..js_snippets import GQL_HELPER_JS
 from .rpc import backend_delete_conversation, backend_release_workers, backend_scan
@@ -164,6 +172,220 @@ def build_account_janitor_prompt(acct: int) -> str:
     )
 
 
+def peek_webui_launch_pacer(*, now_fn: Any = time.time) -> dict[str, Any]:
+    """Return current global Web UI new-session launch timer state without mutating it."""
+    now = float(now_fn())
+    rec = read_json(WEBUI_LAUNCH_PACER_FILE, {})
+    if not isinstance(rec, dict):
+        rec = {}
+    next_allowed = float(rec.get("nextAllowedTs") or 0.0)
+    wait_s = max(0.0, next_allowed - now)
+    return {
+        "ready": wait_s <= 0.0,
+        "waitSecs": round(wait_s, 2),
+        "nextAllowedTs": next_allowed,
+        "lastScheduledTs": float(rec.get("lastScheduledTs") or 0.0),
+        "lastGapSecs": float(rec.get("nextGapSecs") or 0.0),
+        "minIntervalSecs": WEBUI_LAUNCH_MIN_INTERVAL_SECS,
+        "maxIntervalSecs": WEBUI_LAUNCH_MAX_INTERVAL_SECS,
+    }
+
+
+def reserve_webui_launch_slot(
+    *,
+    min_interval_s: float | None = None,
+    max_interval_s: float | None = None,
+    sleep_fn: Any = time.sleep,
+    now_fn: Any = time.time,
+    rand_fn: Any = random.uniform,
+    label: str = "",
+) -> dict[str, Any]:
+    """Enforce a cross-process random ``[60s, 120s]`` timer interval between ANY two new Web UI sessions.
+
+    Reserves a sequential FIFO slot in ``WEBUI_LAUNCH_PACER_FILE`` under an exclusive POSIX lock,
+    schedules the next slot ``U[min_interval_s, max_interval_s]`` seconds later, releases the lock,
+    and sleeps until this caller's scheduled launch timestamp.
+    """
+    lo = WEBUI_LAUNCH_MIN_INTERVAL_SECS if min_interval_s is None else float(min_interval_s)
+    hi = WEBUI_LAUNCH_MAX_INTERVAL_SECS if max_interval_s is None else float(max_interval_s)
+    if min_interval_s is None:
+        lo = max(60.0, lo)
+    if hi < lo:
+        hi = lo
+
+    with webui_launch_lock():
+        now = float(now_fn())
+        rec = read_json(WEBUI_LAUNCH_PACER_FILE, {})
+        if not isinstance(rec, dict):
+            rec = {}
+        prev_next = float(rec.get("nextAllowedTs") or 0.0)
+        scheduled_ts = max(now, prev_next)
+        wait_s = max(0.0, scheduled_ts - now)
+        gap_s = float(rand_fn(lo, hi))
+        next_allowed = scheduled_ts + gap_s
+        atomic_write_json(
+            WEBUI_LAUNCH_PACER_FILE,
+            {
+                "lastScheduledTs": scheduled_ts,
+                "nextAllowedTs": next_allowed,
+                "nextGapSecs": round(gap_s, 3),
+                "minIntervalSecs": lo,
+                "maxIntervalSecs": hi,
+                "lastLabel": label,
+                "updatedTs": int(now),
+            },
+        )
+
+    if wait_s > 0.0:
+        tag = f" ({label})" if label else ""
+        print(
+            f"[webui-launch-pacer] waiting {wait_s:.1f}s before launching new Web UI session{tag} "
+            f"(random next gap={gap_s:.1f}s in [{lo:.0f}s, {hi:.0f}s])",
+            file=sys.stderr,
+            flush=True,
+        )
+        sleep_fn(wait_s)
+    return {
+        "waitedSecs": round(wait_s, 3),
+        "scheduledTs": scheduled_ts,
+        "nextAllowedTs": next_allowed,
+        "nextGapSecs": round(gap_s, 3),
+    }
+
+
+def enqueue_webui_launch(
+    project: str,
+    requests: list[dict[str, Any]],
+    *,
+    model: str | None = DEFAULT_MODEL,
+    effort: str | None = DEFAULT_EFFORT,
+    max_active_per_acct: int = MAX_WORKERS_PER_ACCOUNT,
+    queue_dir: pathlib.Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Enqueue new Web UI session submissions to be launched one at a time on a random 60–120s timer."""
+    proj = sanitize_project_name(project)
+    if not proj:
+        raise ValueError("enqueue_webui_launch requires a non-empty --project name")
+    qdir = pathlib.Path(queue_dir).expanduser() if queue_dir else WEBUI_LAUNCH_QUEUE_DIR
+    qdir.mkdir(parents=True, exist_ok=True)
+    base_ns = time.time_ns()
+    queued: list[dict[str, Any]] = []
+    for idx, req in enumerate(requests):
+        item = dict(req)
+        if item.get("file") and not item.get("text"):
+            item["text"] = pathlib.Path(item["file"]).read_text()
+            item.pop("file", None)
+        if not str(item.get("text") or "").strip():
+            queued.append({"index": idx, "ok": False, "error": "empty_prompt"})
+            continue
+        item.setdefault("model", model or DEFAULT_MODEL)
+        item.setdefault("effort", effort or DEFAULT_EFFORT)
+        item["project"] = proj
+        item["max_active_per_acct"] = int(max_active_per_acct)
+        item["enqueuedTs"] = int(time.time())
+        fname = f"{base_ns + idx:020d}_{proj}_{idx:03d}.json"
+        target = qdir / fname
+        atomic_write_json(target, item)
+        queued.append({"index": idx, "ok": True, "queuedFile": str(target), "project": proj})
+    return queued
+
+
+def list_queued_webui_launches(
+    *,
+    project: str | None = None,
+    queue_dir: pathlib.Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """List pending queued Web UI session submissions in FIFO order."""
+    proj = sanitize_project_name(project)
+    qdir = pathlib.Path(queue_dir).expanduser() if queue_dir else WEBUI_LAUNCH_QUEUE_DIR
+    if not qdir.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for jf in sorted(qdir.glob("*.json")):
+        data = read_json(jf, None)
+        if not isinstance(data, dict):
+            continue
+        if proj and sanitize_project_name(data.get("project")) != proj:
+            continue
+        out.append({
+            "file": jf.name,
+            "project": data.get("project"),
+            "acct": data.get("acct"),
+            "name": data.get("name"),
+            "model": data.get("model"),
+            "effort": data.get("effort"),
+            "enqueuedTs": data.get("enqueuedTs"),
+            "promptHead": str(data.get("text") or "")[:100],
+        })
+    return out
+
+
+def drain_webui_launch_queue(
+    *,
+    project: str | None = None,
+    default_model: str = DEFAULT_MODEL,
+    default_effort: str = DEFAULT_EFFORT,
+    queue_dir: pathlib.Path | str | None = None,
+    now_fn: Any = time.time,
+) -> dict[str, Any]:
+    """Launch AT MOST ONE queued Web UI session if the random 60–120s timer window has elapsed."""
+    proj = sanitize_project_name(project)
+    qdir = pathlib.Path(queue_dir).expanduser() if queue_dir else WEBUI_LAUNCH_QUEUE_DIR
+    if not qdir.exists():
+        return {"launched": 0, "pending": 0, "pacer": peek_webui_launch_pacer(now_fn=now_fn)}
+    pending_files = []
+    for jf in sorted(qdir.glob("*.json")):
+        spec = read_json(jf, None)
+        if not isinstance(spec, dict):
+            continue
+        if proj and sanitize_project_name(spec.get("project")) != proj:
+            continue
+        pending_files.append((jf, spec))
+    if not pending_files:
+        return {"launched": 0, "pending": 0, "pacer": peek_webui_launch_pacer(now_fn=now_fn)}
+    pacer = peek_webui_launch_pacer(now_fn=now_fn)
+    if not pacer["ready"]:
+        return {"launched": 0, "pending": len(pending_files), "pacer": pacer}
+
+    jf, spec = pending_files[0]
+    done_dir = qdir / "done"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    item_proj = sanitize_project_name(spec.get("project") or proj)
+    if not item_proj:
+        return {"launched": 0, "pending": len(pending_files), "error": "missing_project"}
+
+    req = {
+        "text": spec.get("text") or "",
+        "acct": spec.get("acct"),
+        "name": spec.get("name"),
+        "model": spec.get("model") or default_model,
+        "effort": spec.get("effort") or default_effort,
+    }
+    res = backend_claim_and_start(
+        item_proj,
+        [req],
+        model=req["model"],
+        effort=req["effort"],
+        max_active_per_acct=int(spec.get("max_active_per_acct") or MAX_WORKERS_PER_ACCOUNT),
+    )
+    out = {"file": jf.name, "project": item_proj, "ts": int(now_fn()), "result": res}
+    atomic_write_json(done_dir / f"{jf.stem}.result.json", out)
+    if jf.exists():
+        jf.replace(done_dir / jf.name)
+    print(
+        f"WEBUI_LAUNCH_QUEUE_LAUNCHED file={jf.name} project={item_proj} "
+        f"ok={bool(res and res[0].get('ok'))} remaining={len(pending_files) - 1}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return {
+        "launched": 1,
+        "pending": len(pending_files) - 1,
+        "result": res,
+        "pacer": peek_webui_launch_pacer(now_fn=now_fn),
+    }
+
+
 def _interleave_by_acct(items: list[Any], acct_fn: Any) -> list[Any]:
     """Interleave items round-robin across Google account indices."""
     by_acct: dict[int, list[Any]] = {}
@@ -228,6 +450,7 @@ def backend_new_worker(
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
+    reserve_webui_launch_slot(label=f"new-worker:u/{int(acct)}:{reserved_slot_name or 'auto'}")
     js = f"""(async () => {{
 {GQL_HELPER_JS}
   const send = await gqlSendTaskTurn({{
@@ -397,10 +620,13 @@ def backend_prompt_batch(
             results.append({"name": name, "acct": acct, "convId": cid, "ok": False, "error": str(exc)})
             continue
 
-        prev_ts = last_acct_ts.get(acct, 0.0)
-        wait_acct = max(1.2, stagger_s) - (time.time() - prev_ts)
-        if prev_ts > 0 and wait_acct > 0:
-            time.sleep(wait_acct)
+        if starting_fresh:
+            reserve_webui_launch_slot(label=f"fresh:u/{acct}:{name}")
+        else:
+            prev_ts = last_acct_ts.get(acct, 0.0)
+            wait_acct = max(1.2, stagger_s) - (time.time() - prev_ts)
+            if prev_ts > 0 and wait_acct > 0:
+                time.sleep(wait_acct)
 
         if old_unnamed_cid:
             try:
@@ -848,13 +1074,17 @@ def drain_dispatch_queue(
             if claim_reqs:
                 if not job_proj:
                     raise RuntimeError("dispatch queue 'claim' requires 'project' (or watcher --project)")
-                out["claimed"] = backend_claim_and_start(
+                out["queued_claims"] = enqueue_webui_launch(
                     job_proj,
                     claim_reqs,
-                    stagger_s=float(spec.get("stagger_s", 1.5)),
                     model=default_model,
                     effort=default_effort,
                     max_active_per_acct=int(spec.get("max_active_per_acct", MAX_WORKERS_PER_ACCOUNT)),
+                )
+                out["claimed"] = drain_webui_launch_queue(
+                    project=job_proj,
+                    default_model=default_model,
+                    default_effort=default_effort,
                 )
             prompts = spec.get("prompts") or []
             if prompts:

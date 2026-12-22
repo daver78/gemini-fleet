@@ -22,6 +22,10 @@ from .dispatch import (
     backend_new_worker,
     backend_prompt_batch,
     backend_wipe_account_vm,
+    drain_webui_launch_queue,
+    enqueue_webui_launch,
+    list_queued_webui_launches,
+    peek_webui_launch_pacer,
 )
 from .rpc import (
     backend_abort,
@@ -177,6 +181,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_w.add_argument("--model", default=DEFAULT_MODEL)
     sp_w.add_argument("--effort", default=DEFAULT_EFFORT)
 
+    sp_ql = sub.add_parser("queue-launch", help="Enqueue new Web UI session submissions to launch one at a time every random 60-120s.")
+    sp_ql.add_argument("jobs_json", help="Path to JSON file listing [{text|file, acct?, name?, model?, effort?}]")
+    sp_ql.add_argument("--project", default=argparse.SUPPRESS)
+    sp_ql.add_argument("--max-active-per-acct", type=int, default=MAX_WORKERS_PER_ACCOUNT)
+    sp_ql.add_argument("--model", default=DEFAULT_MODEL)
+    sp_ql.add_argument("--effort", default=DEFAULT_EFFORT)
+
+    sp_qs = sub.add_parser("queue-status", help="Show pending timer-queued Web UI session launches and current 60-120s pacer timer.")
+    sp_qs.add_argument("--project", default=argparse.SUPPRESS)
+    sp_qs.add_argument("--drain-one", action="store_true", help="Launch at most one queued session now if the random 60-120s timer has elapsed.")
+
     sub.add_parser("sync-panel", help="Sync newly provisioned workers from Fleet Panel localStorage into sessions JSON.")
     return p
 
@@ -328,6 +343,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "watch":
         args.project = eff_project
         cmd_watch(args)
+        return 0
+    if args.cmd == "queue-launch":
+        if not eff_project:
+            raise SystemExit("queue-launch requires --project <projName> (or GEMINI_PROJECT)")
+        spec = json.loads(pathlib.Path(args.jobs_json).read_text())
+        reqs = spec if isinstance(spec, list) else (spec.get("claim") or spec.get("jobs") or [])
+        queued = enqueue_webui_launch(
+            eff_project, reqs, model=args.model, effort=args.effort, max_active_per_acct=args.max_active_per_acct,
+        )
+        print(json.dumps({"queued": queued, "pacer": peek_webui_launch_pacer()}, indent=2))
+        return 0
+    if args.cmd == "queue-status":
+        if args.drain_one:
+            print(json.dumps(drain_webui_launch_queue(project=eff_project), indent=2))
+        else:
+            print(json.dumps({
+                "pacer": peek_webui_launch_pacer(),
+                "pending": list_queued_webui_launches(project=eff_project),
+            }, indent=2))
         return 0
     if args.cmd == "sync-panel":
         print(json.dumps(sync_from_panel(), indent=2))

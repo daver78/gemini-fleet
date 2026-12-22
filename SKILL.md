@@ -90,7 +90,8 @@ python3 "$FLEET_DIR/fleet_resources.py" survey --resolve-colab-emails --push-pan
 
 1. **NEVER reverse-engineer, spoof, solve, or bypass CAPTCHAs (`/sorry/index`) or anti-bot checks.** Pass `redirect: "manual"` on every fetch; halt immediately on `opaqueredirect` (`SORRY_REDIRECT`) or HTTP `429` and hand the challenge to the human user.
 2. **NEVER run `agent-browser --auto-connect` or bare `agent-browser` without `--session gemini-pool` once attached** (opens a second CDP socket and triggers unsolicited Chrome remote-debugging dialogs).
-3. **Pacing & chunking:** Interleave writes round-robin across accounts; chunk `hNvQHb` scans to `<= 6`/account; enforce backoff on account-level quota `1095`.
+3. **Strict random 1–2 minute new-session launch pacing (MANDATORY):** NEVER start new Web UI worker sessions faster than **1 minute apart**! Every new Web UI session launch (`new-worker`, `claim`, `prompt`/`prompt-batch` on `FREE` slots) is globally serialized across processes via `webui_launch_pacer.json` with a **random interval uniformly sampled in `[60s, 120s]`** (`GEMINI_WEBUI_LAUNCH_MIN_SECS=60`, `GEMINI_WEBUI_LAUNCH_MAX_INTERVAL_SECS=120`) so Google's service is never overloaded. For multi-session batches, prefer the non-blocking timer queue (`gemini_backend.py --project <proj> queue-launch jobs.json` + `watch --daemon`, or `queue-status --drain-one`), which launches at most **1 new Web UI session every random 60–120s**.
+4. **Chunking & backoff:** Interleave existing-session writes round-robin across accounts; chunk `hNvQHb` scans to `<= 6`/account; enforce backoff on account-level quota `1095`.
 
 ### Shared-VM Hardware Limits (Per Ultra Account) & Mandatory Cleanup
 

@@ -27,6 +27,7 @@ from .dispatch import (
     backend_prompt_batch,
     build_account_janitor_prompt,
     drain_dispatch_queue,
+    drain_webui_launch_queue,
 )
 from .rpc import backend_abort, backend_download, backend_release_workers, backend_scan
 from .state import (
@@ -419,6 +420,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             return
         if dispatch_dir:
             drain_dispatch_queue(dispatch_dir, default_model=args.model, default_effort=args.effort, project=project)
+        drain_webui_launch_queue(project=project, default_model=args.model, default_effort=args.effort)
 
         try:
             all_items = load_tracked_conversations(project=project, include_free=False)

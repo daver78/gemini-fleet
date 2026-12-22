@@ -33,6 +33,13 @@ DEFAULT_MAX_HM_PER_COLAB_ACCT = 5
 DEFAULT_COLAB_IDLE_REAP_SECS = 60
 DEFAULT_COLAB_REAPER_INTERVAL_SECS = 15
 
+# Global Web UI new-session launch pacing (random 60..120s timer between any two new Web UI sessions)
+WEBUI_LAUNCH_MIN_INTERVAL_SECS = max(60.0, float(os.environ.get("GEMINI_WEBUI_LAUNCH_MIN_SECS", "60.0")))
+WEBUI_LAUNCH_MAX_INTERVAL_SECS = max(
+    WEBUI_LAUNCH_MIN_INTERVAL_SECS,
+    float(os.environ.get("GEMINI_WEBUI_LAUNCH_MAX_SECS", "120.0")),
+)
+
 # Runtime state & profile directories (strictly outside repo)
 STATE_DIR = pathlib.Path(
     os.environ.get("GEMINI_FLEET_STATE_DIR") or (HOME / ".cache" / "gemini-web-fleet")
@@ -66,6 +73,9 @@ COLAB_REAPER_LOG_FILE = STATE_DIR / "colab_reaper.log"
 ONBOARDING_FILE = STATE_DIR / "onboarding_complete.json"
 POOL_LOCK_FILE = STATE_DIR / "gemini_pool.lock"
 STATE_LOCK_FILE = STATE_DIR / "gemini_fleet_state.lock"
+WEBUI_LAUNCH_PACER_FILE = STATE_DIR / "webui_launch_pacer.json"
+WEBUI_LAUNCH_LOCK_FILE = STATE_DIR / "webui_launch_pacer.lock"
+WEBUI_LAUNCH_QUEUE_DIR = STATE_DIR / "webui_launch_queue"
 COLAB_DEFAULT_SESSIONS_FILE = HOME / ".config" / "colab-cli" / "sessions.json"
 PANEL_BUNDLE_FILE = REPO_ROOT / "gemini_fleet_panel.js"
 
@@ -124,6 +134,11 @@ def state_lock() -> FileLock:
 def pool_lock() -> FileLock:
     """Lock serializing single-session ``agent-browser`` CDP evaluations."""
     return FileLock(POOL_LOCK_FILE)
+
+
+def webui_launch_lock() -> FileLock:
+    """Lock serializing cross-process Web UI new-session launch pacing slots."""
+    return FileLock(WEBUI_LAUNCH_LOCK_FILE)
 
 
 def read_json(path: pathlib.Path, default: Any) -> Any:
