@@ -252,6 +252,129 @@ class ConfigAndStateTests(unittest.TestCase):
                 self.assertEqual(att2, att1)
                 self.assertEqual(len(calls), 4)
 
+                # TTL expiry forces fresh upload instead of returning stale Scotty blobId
+                clock = [1000.0]
+                gf_rpc._ATTACHMENT_BLOB_CACHE.clear()
+                calls.clear()
+                gf_rpc.backend_upload_attachment(2, f, chunk_bytes=65536, cache_ttl_s=60.0, now_fn=lambda: clock[0])
+                self.assertEqual(len(calls), 4)
+                clock[0] = 1030.0
+                gf_rpc.backend_upload_attachment(2, f, chunk_bytes=65536, cache_ttl_s=60.0, now_fn=lambda: clock[0])
+                self.assertEqual(len(calls), 4)
+                clock[0] = 1061.0
+                gf_rpc.backend_upload_attachment(2, f, chunk_bytes=65536, cache_ttl_s=60.0, now_fn=lambda: clock[0])
+                self.assertEqual(len(calls), 8)
+
+    def test_slot_lease_persists_across_pacer_and_blocks_concurrent_claim(self) -> None:
+        from gemini_fleet.backend import state as backend_state
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = pathlib.Path(td) / "sessions.json"
+            now = backend_state.time.time()
+            with mock.patch.object(backend_state, "SESSIONS_FILE", sf), \
+                 mock.patch.object(backend_state, "load_state", return_value={"convs": {}}):
+                backend_state.save_sessions_raw([
+                    {
+                        "name": "u2_free1",
+                        "acct": 2,
+                        "convId": None,
+                        "project": None,
+                        "reservedUntilTs": now + 300.0,
+                        "reservedProject": "zed",
+                        "leaseToken": "tok_abc",
+                    },
+                    {
+                        "name": "u2_free2",
+                        "acct": 2,
+                        "convId": None,
+                        "project": None,
+                        "reservedUntilTs": now - 5.0,
+                        "reservedProject": "zed",
+                        "leaseToken": "tok_expired",
+                    },
+                ])
+                loaded = backend_state.load_sessions_raw()
+                self.assertEqual(loaded[0].get("leaseToken"), "tok_abc")
+                self.assertEqual(loaded[0].get("reservedProject"), "zed")
+                self.assertTrue(backend_state.slot_has_active_lease(loaded[0]))
+                # Expired lease is stripped cleanly
+                self.assertNotIn("leaseToken", loaded[1])
+                self.assertFalse(backend_state.slot_has_active_lease(loaded[1]))
+                # list_free_slots skips actively leased slot
+                free = backend_state.list_free_slots(acct=2)
+                self.assertEqual([s["name"] for s in free], ["u2_free2"])
+
+    def test_drain_webui_launch_queue_defers_unfilled_and_1095_instead_of_dropping(self) -> None:
+        from gemini_fleet.backend import dispatch as gf_disp
+
+        with tempfile.TemporaryDirectory() as td:
+            qdir = pathlib.Path(td) / "queue"
+            pacer_file = pathlib.Path(td) / "pacer.json"
+            enqueue_webui_launch("zed", [{"text": "Job 1"}, {"text": "Job 2"}], queue_dir=qdir)
+            with mock.patch.object(gf_disp, "WEBUI_LAUNCH_PACER_FILE", pacer_file):
+                # 1. no_unnamed_free_worker_available -> stays queued (NOT moved to done/)
+                with mock.patch.object(
+                    gf_disp,
+                    "backend_claim_and_start",
+                    return_value=[{"ok": False, "error": "no_unnamed_free_worker_available"}],
+                ):
+                    r1 = drain_webui_launch_queue(project="zed", queue_dir=qdir)
+                    self.assertEqual(r1["launched"], 0)
+                    self.assertEqual(r1["deferred"], 1)
+                    self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+
+                # 2. Quota 1095 -> stays queued (NOT moved to done/)
+                with mock.patch.object(
+                    gf_disp,
+                    "backend_claim_and_start",
+                    return_value=[{"ok": False, "send": {"errSnippet": "error 1095 rate limit"}}],
+                ):
+                    r2 = drain_webui_launch_queue(project="zed", queue_dir=qdir)
+                    self.assertEqual(r2["launched"], 0)
+                    self.assertEqual(r2["reason"], "quota_1095")
+                    self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+
+                # 3. Bot-gate block -> raises HUB_GATE_BLOCKED and stays queued
+                with mock.patch.object(
+                    gf_disp,
+                    "backend_claim_and_start",
+                    return_value=[{"ok": False, "blocked": {"blocked": "http_503"}}],
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        drain_webui_launch_queue(project="zed", queue_dir=qdir)
+                    self.assertIn("HUB_GATE_BLOCKED", str(ctx.exception))
+                    self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+
+    def test_sorry_503_and_scotty_guards_in_js_and_rpc(self) -> None:
+        from gemini_fleet import js_snippets as gf_js
+        from gemini_fleet.backend import dispatch as gf_disp
+        from gemini_fleet.backend import rpc as gf_rpc
+        from gemini_fleet.backend import watcher as gf_watch
+
+        # JS snippet guards: HTTP_503 in batchRpc/gql, redirect: 'manual' in scotty, no acct-0 fallback for acct>0
+        self.assertIn("resp.status === 503", gf_js.ACCOUNT_CTX_HELPER_JS)
+        self.assertIn("redirect: 'manual'", gf_js.SCOTTY_UPLOAD_HELPER_JS)
+        self.assertGreaterEqual(gf_js.SCOTTY_UPLOAD_HELPER_JS.count("redirect: 'manual'"), 3)
+        self.assertIn("if (acct === 0)", gf_js.SCOTTY_UPLOAD_HELPER_JS)
+        self.assertIn("scotty_cfg_http_", gf_js.SCOTTY_UPLOAD_HELPER_JS)
+
+        # _is_sorry_or_bot_gate catches HTTP 503
+        self.assertTrue(gf_disp._is_sorry_or_bot_gate({"status": 503}))
+        self.assertTrue(gf_disp._is_sorry_or_bot_gate({"err": "HTTP_503"}))
+
+        # backend_scan raises HUB_GATE_BLOCKED on HTTP 503
+        with mock.patch.object(gf_rpc, "check_hub_and_sorry_gate", return_value={"ok": True}), \
+             mock.patch.object(gf_rpc, "ab_eval", return_value=[{"name": "u0", "acct": 0, "status": 503, "err": "HTTP_503"}]):
+            with self.assertRaises(RuntimeError) as ctx:
+                gf_rpc.backend_scan([{"name": "u0", "acct": 0, "convId": "abc"}])
+            self.assertIn("HUB_GATE_BLOCKED", str(ctx.exception))
+
+        # Watcher hard bot-gate helper halts daemon mode on sorry_page / 503, not wrong_origin
+        self.assertTrue(gf_watch._is_hard_bot_gate_state({"blocked": "sorry_page"}))
+        self.assertTrue(gf_watch._is_hard_bot_gate_state({"blocked": "http_503"}))
+        self.assertFalse(gf_watch._is_hard_bot_gate_state({"blocked": "wrong_origin"}))
+        self.assertTrue(gf_watch._is_bot_gate_exception(RuntimeError("HTTP_503 mid scan")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,6 +75,7 @@ POOL_LOCK_FILE = STATE_DIR / "gemini_pool.lock"
 STATE_LOCK_FILE = STATE_DIR / "gemini_fleet_state.lock"
 WEBUI_LAUNCH_PACER_FILE = STATE_DIR / "webui_launch_pacer.json"
 WEBUI_LAUNCH_LOCK_FILE = STATE_DIR / "webui_launch_pacer.lock"
+WEBUI_LAUNCH_QUEUE_LOCK_FILE = STATE_DIR / "webui_launch_queue.lock"
 WEBUI_LAUNCH_QUEUE_DIR = STATE_DIR / "webui_launch_queue"
 COLAB_DEFAULT_SESSIONS_FILE = HOME / ".config" / "colab-cli" / "sessions.json"
 PANEL_BUNDLE_FILE = REPO_ROOT / "gemini_fleet_panel.js"
@@ -113,6 +114,7 @@ class FileLock:
 
     def __enter__(self) -> "FileLock":
         ensure_state_dir()
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         self._fp = open(self._lock_path, "a+")
         fcntl.flock(self._fp.fileno(), fcntl.LOCK_EX)
         return self
@@ -139,6 +141,11 @@ def pool_lock() -> FileLock:
 def webui_launch_lock() -> FileLock:
     """Lock serializing cross-process Web UI new-session launch pacing slots."""
     return FileLock(WEBUI_LAUNCH_LOCK_FILE)
+
+
+def webui_queue_lock() -> FileLock:
+    """Lock serializing Web UI queued launch draining across concurrent watchers."""
+    return FileLock(WEBUI_LAUNCH_QUEUE_LOCK_FILE)
 
 
 def read_json(path: pathlib.Path, default: Any) -> Any:

@@ -307,8 +307,12 @@ def resolve_live_worker_entry(
     rec = reg_workers.get(wid)
     if not isinstance(rec, dict):
         return None
-    if rec.get("kind") == "WORKING" and not pid_alive(rec.get("pid")):
-        return None
+    if rec.get("kind") == "WORKING":
+        if rec.get("detached"):
+            if (now_ts - int(rec.get("updatedTs") or 0)) > 120:
+                return None
+        elif not pid_alive(rec.get("pid")):
+            return None
     if rec.get("kind") in ("DONE", "ERROR") and (now_ts - int(rec.get("updatedTs") or 0)) > 900:
         return None
     return rec

@@ -370,7 +370,27 @@ def _handle_vm_health_and_janitors(
             elif "1095" in str((jr.get("send") or {}).get("errSnippet") or ""):
                 acct_backoff_until[ja] = time.time() + 45.0
         print(f"BACKEND_AUTO_JANITOR_DONE project={project or '*'} cycle={cycle} count={len(jres)} results={json.dumps(jres)}", file=sys.stderr, flush=True)
+        if any(x.get("blocked") for x in jres):
+            raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': 'janitor_bot_gate', 'results': jres})}")
     return janitor_needed
+
+
+_BOT_GATE_MARKERS = ("HUB_GATE_BLOCKED", "SORRY_REDIRECT", "HTTP_429", "HTTP_503", "sorry_page", "http_429", "http_503")
+
+
+def _is_hard_bot_gate_state(gate: dict[str, Any] | None) -> bool:
+    """Return True if a hub gate dict represents a Sorry/429/503 anti-bot or service block."""
+    if not isinstance(gate, dict):
+        return False
+    blk = str(gate.get("blocked") or "").lower()
+    return blk in ("sorry_page", "sorry_redirect", "http_429", "http_503") or "sorry" in blk or "429" in blk or "503" in blk
+
+
+def _is_bot_gate_exception(exc: Exception) -> bool:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return False
+    msg = str(exc)
+    return any(tok in msg for tok in _BOT_GATE_MARKERS)
 
 
 def cmd_watch(args: argparse.Namespace) -> None:
@@ -414,13 +434,27 @@ def cmd_watch(args: argparse.Namespace) -> None:
             ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "gate": gate}
             print(json.dumps(ev, indent=2), flush=True)
             _append_event(events_jsonl, ev)
-            if daemon_mode:
-                time.sleep(30.0)
-                continue
-            return
-        if dispatch_dir:
-            drain_dispatch_queue(dispatch_dir, default_model=args.model, default_effort=args.effort, project=project)
-        drain_webui_launch_queue(project=project, default_model=args.model, default_effort=args.effort)
+            if _is_hard_bot_gate_state(gate) or not daemon_mode:
+                print(
+                    f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=hub_gate gate={json.dumps(gate)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+            time.sleep(30.0)
+            continue
+        try:
+            if dispatch_dir:
+                drain_dispatch_queue(dispatch_dir, default_model=args.model, default_effort=args.effort, project=project)
+            drain_webui_launch_queue(project=project, default_model=args.model, default_effort=args.effort)
+        except Exception as exc:
+            if _is_bot_gate_exception(exc):
+                ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "phase": "queue", "error": str(exc)}
+                print(json.dumps(ev, indent=2), flush=True)
+                print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=queue reason={exc}", file=sys.stderr, flush=True)
+                _append_event(events_jsonl, ev)
+                return
+            print(f"BACKEND_QUEUE_ERR project={project or '*'} cycle={cycle}: {exc}", file=sys.stderr, flush=True)
 
         try:
             all_items = load_tracked_conversations(project=project, include_free=False)
@@ -439,7 +473,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 last_progress[r["name"]] = cur_sig
         except Exception as exc:
             msg = str(exc)
-            if not isinstance(exc, subprocess.TimeoutExpired) and ("HUB_GATE_BLOCKED" in msg or "SORRY_REDIRECT" in msg):
+            if _is_bot_gate_exception(exc):
                 ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "error": msg}
                 print(json.dumps(ev, indent=2), flush=True)
                 print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} reason={msg}", file=sys.stderr, flush=True)
@@ -450,17 +484,27 @@ def cmd_watch(args: argparse.Namespace) -> None:
             continue
 
         # Phase 0: Shared-VM ENOSPC / PID-exhaustion guard
-        janitor_needed_accts = _handle_vm_health_and_janitors(
-            enriched,
-            project=project,
-            cycle=cycle,
-            auto_resume=auto_resume,
-            model=args.model,
-            effort=args.effort,
-            janitor_last_ts=janitor_last_ts,
-            acct_backoff_until=acct_backoff_until,
-            pid_hold_seen_reqs=pid_hold_seen_reqs,
-        )
+        try:
+            janitor_needed_accts = _handle_vm_health_and_janitors(
+                enriched,
+                project=project,
+                cycle=cycle,
+                auto_resume=auto_resume,
+                model=args.model,
+                effort=args.effort,
+                janitor_last_ts=janitor_last_ts,
+                acct_backoff_until=acct_backoff_until,
+                pid_hold_seen_reqs=pid_hold_seen_reqs,
+            )
+        except Exception as exc:
+            if _is_bot_gate_exception(exc):
+                ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "phase": "janitor", "error": str(exc)}
+                print(json.dumps(ev, indent=2), flush=True)
+                print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=janitor reason={exc}", file=sys.stderr, flush=True)
+                _append_event(events_jsonl, ev)
+                return
+            print(f"BACKEND_JANITOR_ERR project={project or '*'} cycle={cycle}: {exc}", file=sys.stderr, flush=True)
+            janitor_needed_accts = set()
 
         # Phase 1: Instant programmatic Computer Use approvals
         approvals = [
@@ -587,8 +631,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             if rz.get("ok"):
                                 _mark_worker_live(enriched, rz["name"], (rz.get("send") or {}).get("reqId"), "Recovered from zombie — running…")
                         print(f"BACKEND_ZOMBIE_RESUMED project={project or '*'} cycle={cycle} count={len(resumed_z_log)} pending={len(eligible_z)-len(batch_z)} results={json.dumps(resumed_z_log)}", file=sys.stderr, flush=True)
-                        if any(x.get("blocked") for x in resumed_z_log) and not daemon_mode:
-                            print(json.dumps({"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "resumed": resumed_z_log}, indent=2), flush=True)
+                        if any(x.get("blocked") for x in resumed_z_log):
+                            ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "phase": "zombie_resume", "resumed": resumed_z_log}
+                            print(json.dumps(ev, indent=2), flush=True)
+                            print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=zombie_resume", file=sys.stderr, flush=True)
+                            _append_event(events_jsonl, ev)
                             return
 
         # Phase 3b: Auto-release & delete completed ephemeral full-VM wipe conversations

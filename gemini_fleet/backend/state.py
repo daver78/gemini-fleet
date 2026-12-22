@@ -35,11 +35,21 @@ def save_state(st: dict[str, Any]) -> None:
     atomic_write_json(STATE_FILE, st, sort_keys=True)
 
 
+def slot_has_active_lease(entry: dict[str, Any], *, now: float | None = None) -> bool:
+    """Return True if a ``convId=None`` slot currently holds an unexpired launch lease."""
+    if entry.get("convId"):
+        return False
+    ts = float(entry.get("reservedUntilTs") or 0.0)
+    cur = time.time() if now is None else float(now)
+    return ts > cur
+
+
 def load_sessions_raw() -> list[dict[str, Any]]:
-    """Read raw worker slot records from ``SESSIONS_FILE`` (preserving free ``convId=None`` slots)."""
+    """Read raw worker slot records from ``SESSIONS_FILE`` (preserving free slots and active leases)."""
     data = read_json(SESSIONS_FILE, None)
     if not isinstance(data, dict):
         return []
+    now = time.time()
     out: list[dict[str, Any]] = []
     for entry in data.get("sessions", []):
         if not isinstance(entry, dict) or "acct" not in entry:
@@ -52,12 +62,22 @@ def load_sessions_raw() -> list[dict[str, Any]]:
         rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
         if cid and entry.get("ephemeralWipe"):
             rec["ephemeralWipe"] = True
+        elif not cid:
+            until = float(entry.get("reservedUntilTs") or 0.0)
+            if until > now:
+                rec["reservedUntilTs"] = until
+                rproj = sanitize_project_name(entry.get("reservedProject"))
+                if rproj:
+                    rec["reservedProject"] = rproj
+                if entry.get("leaseToken"):
+                    rec["leaseToken"] = str(entry["leaseToken"])
         out.append(rec)
     return out
 
 
 def save_sessions_raw(entries: list[dict[str, Any]]) -> None:
     """Atomically write worker slot records to ``SESSIONS_FILE`` (call inside ``state_lock()``)."""
+    now = time.time()
     cleaned: list[dict[str, Any]] = []
     seen_names: set[tuple[int, str]] = set()
     for e in sorted(entries, key=lambda x: (int(x["acct"]), str(x["name"]))):
@@ -71,6 +91,15 @@ def save_sessions_raw(entries: list[dict[str, Any]]) -> None:
         rec: dict[str, Any] = {"name": name, "acct": acct, "convId": cid, "project": proj}
         if cid and e.get("ephemeralWipe"):
             rec["ephemeralWipe"] = True
+        elif not cid:
+            until = float(e.get("reservedUntilTs") or 0.0)
+            if until > now:
+                rec["reservedUntilTs"] = until
+                rproj = sanitize_project_name(e.get("reservedProject"))
+                if rproj:
+                    rec["reservedProject"] = rproj
+                if e.get("leaseToken"):
+                    rec["leaseToken"] = str(e["leaseToken"])
         cleaned.append(rec)
     atomic_write_json(SESSIONS_FILE, {"sessions": cleaned})
 
@@ -133,13 +162,14 @@ def load_tracked_conversations(
 
 
 def list_free_slots(acct: int | None = None, include_unnamed_idle: bool = True) -> list[dict[str, Any]]:
-    """Return ONLY unnamed worker slots eligible to be claimed by any coordinator instance."""
+    """Return ONLY unnamed, unleased worker slots eligible to be claimed by any coordinator instance."""
     convs = load_state().get("convs", {})
+    now = time.time()
     out: list[dict[str, Any]] = []
     for entry in load_sessions_raw():
         if acct is not None and int(entry["acct"]) != int(acct):
             continue
-        if entry.get("project"):
+        if entry.get("project") or slot_has_active_lease(entry, now=now):
             continue
         cid = entry.get("convId")
         if not cid:

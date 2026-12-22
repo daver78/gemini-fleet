@@ -24,6 +24,7 @@ from ..config import (
     PI_PROFILES_DIR,
     REPO_ROOT,
     STATE_DIR,
+    WEBUI_LAUNCH_MAX_INTERVAL_SECS,
     agy_bin,
     list_profile_dirs,
     pi_bin,
@@ -272,32 +273,92 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if args.dry_run:
         return 0
 
+    def _run_web_prompt_batch(web_items: list[tuple[int, dict[str, Any], str]]) -> list[dict[str, Any]]:
+        """Dispatch Lane A Web UI items without hitting 60s subprocess timeouts against the 60–120s pacer."""
+        if not web_items:
+            return []
+        # When a project is set and multiple Web UI launches are planned, route through the
+        # non-blocking paced launch queue and drain the first slot immediately.
+        if args.project and len(web_items) > 1:
+            from ..backend.dispatch import drain_webui_launch_queue, enqueue_webui_launch
+
+            reqs = [
+                {
+                    "text": pr,
+                    "name": str(it["target"]),
+                    "model": "4 Neon",
+                    "effort": "high",
+                }
+                for _, it, pr in web_items
+            ]
+            queued = enqueue_webui_launch(args.project, reqs, model="4 Neon", effort="high")
+            drained = drain_webui_launch_queue(project=args.project, default_model="4 Neon", default_effort="high")
+            out_web: list[dict[str, Any]] = []
+            for q_idx, q in enumerate(queued):
+                out_web.append({
+                    "ok": bool(q.get("ok")),
+                    "service": "web",
+                    "queued": True,
+                    "queuedFile": q.get("queuedFile"),
+                    "initialDrain": drained if q_idx == 0 else None,
+                })
+            return out_web
+
+        # Single Web UI launch (or projectless direct prompt): serialize cleanly with pacer-aware timeout.
+        out_web = []
+        per_slot_budget = int(max(120.0, WEBUI_LAUNCH_MAX_INTERVAL_SECS)) + 90
+        for rank, (idx, it, pr) in enumerate(web_items):
+            tf = STATE_DIR / f"dispatch_web_{int(time.time())}_{idx}.prompt.txt"
+            tf.write_text(pr)
+            cmd = [
+                sys.executable, str(REPO_ROOT / "gemini_backend.py"), "prompt", str(it["target"]),
+                "--file", str(tf), "--model", "4 Neon", "--effort", "high",
+            ]
+            if args.project:
+                cmd.extend(["--project", args.project])
+            timeout_s = per_slot_budget * (rank + 1)
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+                out_web.append({
+                    "ok": r.returncode == 0,
+                    "service": "web",
+                    "target": str(it["target"]),
+                    "rc": r.returncode,
+                    "stdout": (r.stdout or "")[-500:],
+                    "stderr": (r.stderr or "")[-300:],
+                })
+            except subprocess.TimeoutExpired:
+                out_web.append({
+                    "ok": False,
+                    "service": "web",
+                    "target": str(it["target"]),
+                    "error": f"timeout after {timeout_s}s",
+                })
+        return out_web
+
     results: list[dict[str, Any]] = []
+    web_items: list[tuple[int, dict[str, Any], str]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.max_parallel)) as ex:
-        futs = []
+        futs: list[concurrent.futures.Future[Any]] = []
         for idx, item in enumerate(plan):
             job = item["job"]
             prompt = read_prompt(job.get("prompt"), job.get("promptFile"))
             cwd = job.get("cwd") or args.cwd
             if item["tier"] == "A_web":
-                tf = STATE_DIR / f"dispatch_web_{int(time.time())}_{idx}.prompt.txt"
-                tf.write_text(prompt)
-                cmd = [
-                    sys.executable, str(REPO_ROOT / "gemini_backend.py"), "prompt", str(item["target"]),
-                    "--file", str(tf), "--model", "4 Neon", "--effort", "high",
-                ]
-                if args.project:
-                    cmd.extend(["--project", args.project])
-                futs.append(ex.submit(subprocess.run, cmd, capture_output=True, text=True, timeout=60))
+                web_items.append((idx, item, prompt))
             elif item.get("service") == "pi-api-key":
                 futs.append(ex.submit(run_pi_session, item["profile"], "api-key", prompt, cwd=cwd))
             elif item.get("service") == "pi-oauth":
                 futs.append(ex.submit(run_pi_session, item["profile"], "oauth", prompt, cwd=cwd))
             elif item.get("service") == "agy":
                 futs.append(ex.submit(run_agy_session, item["profile"], prompt, cwd=cwd, force=True))
+        if web_items:
+            futs.insert(0, ex.submit(_run_web_prompt_batch, web_items))
         for f in futs:
             res = f.result()
-            if isinstance(res, subprocess.CompletedProcess):
+            if isinstance(res, list):
+                results.extend(res)
+            elif isinstance(res, subprocess.CompletedProcess):
                 results.append({"ok": res.returncode == 0, "service": "web", "stdout": res.stdout[-500:]})
             else:
                 results.append(res)

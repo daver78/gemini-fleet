@@ -406,10 +406,9 @@ def _build_worker_boxes(
                 act = resolve_live_worker_entry(wid, reg_workers, live_procs, now_ts)
                 act_rec = colab_activity.get(f"{prof}:{sname}") or {}
                 act_pid = act_rec.get("pid")
-                act_busy_live = (
-                    bool(act_rec.get("busy"))
-                    and pid_alive(act_pid if isinstance(act_pid, int) else None)
-                    and ((not act_rec.get("detached")) or (now_ts - float(act_rec.get("lastActiveTs") or 0)) <= 120)
+                act_busy_live = bool(act_rec.get("busy")) and (
+                    (bool(act_rec.get("detached")) and (now_ts - float(act_rec.get("lastActiveTs") or 0)) <= 120)
+                    or (not act_rec.get("detached") and pid_alive(act_pid if isinstance(act_pid, int) else None))
                 )
                 act_working_live = (
                     bool(act and act.get("kind") == "WORKING")

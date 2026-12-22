@@ -8,6 +8,7 @@ import pathlib
 import random
 import sys
 import time
+import uuid
 from typing import Any
 
 from ..browser import ab_eval, broadcast_panel_sync, check_hub_and_sorry_gate
@@ -19,6 +20,7 @@ from ..config import (
     WEBUI_LAUNCH_MIN_INTERVAL_SECS,
     WEBUI_LAUNCH_PACER_FILE,
     WEBUI_LAUNCH_QUEUE_DIR,
+    FileLock,
     atomic_write_json,
     ensure_project_header,
     extract_project_from_text,
@@ -38,6 +40,7 @@ from .state import (
     resolve_target,
     save_sessions_raw,
     save_state,
+    slot_has_active_lease,
 )
 
 DEFAULT_CONTINUE_PROMPT = os.environ.get(
@@ -320,6 +323,35 @@ def list_queued_webui_launches(
     return out
 
 
+_PERMANENT_QUEUE_ERRORS = frozenset({
+    "empty_prompt",
+    "missing_project",
+})
+
+
+def _is_retryable_queue_result(item: dict[str, Any] | None) -> tuple[bool, str]:
+    """Return ``(retryable, reason)`` for a single ``backend_claim_and_start`` result."""
+    if not isinstance(item, dict):
+        return (True, "empty_result")
+    if item.get("ok"):
+        return (False, "ok")
+    if item.get("blocked"):
+        return (True, f"blocked:{item.get('blocked')}")
+    if item.get("skipped_1095"):
+        return (True, "skipped_1095")
+    err = str(item.get("error") or "")
+    if err in _PERMANENT_QUEUE_ERRORS or err.startswith(("PROJECT_HEADER_MISMATCH", "PROJECT_OWNERSHIP_CONFLICT")):
+        return (False, err)
+    if err in ("no_unnamed_free_worker_available", "already_running_on_backend") or err.startswith("SLOT_ALREADY_LEASED"):
+        return (True, err)
+    send = item.get("send") if isinstance(item.get("send"), dict) else {}
+    if _is_sorry_or_bot_gate(send):
+        return (True, f"bot_gate:{send.get('blocked') or send.get('status')}")
+    if "1095" in str(send.get("errSnippet") or "") or "1095" in err:
+        return (True, "quota_1095")
+    return (True, err or "transient_send_failure")
+
+
 def drain_webui_launch_queue(
     *,
     project: str | None = None,
@@ -328,63 +360,112 @@ def drain_webui_launch_queue(
     queue_dir: pathlib.Path | str | None = None,
     now_fn: Any = time.time,
 ) -> dict[str, Any]:
-    """Launch AT MOST ONE queued Web UI session if the random 60–120s timer window has elapsed."""
+    """Launch AT MOST ONE queued Web UI session if the random 60–120s timer window has elapsed.
+
+    Serialized via a queue directory lock so concurrent watchers never double-launch the same
+    queued job. Retryable/unfilled failures (e.g. ``no_unnamed_free_worker_available``, ``1095``,
+    or bot-gate blocks) keep the job in the pending queue instead of silently dropping it.
+    """
     proj = sanitize_project_name(project)
     qdir = pathlib.Path(queue_dir).expanduser() if queue_dir else WEBUI_LAUNCH_QUEUE_DIR
     if not qdir.exists():
         return {"launched": 0, "pending": 0, "pacer": peek_webui_launch_pacer(now_fn=now_fn)}
-    pending_files = []
-    for jf in sorted(qdir.glob("*.json")):
-        spec = read_json(jf, None)
-        if not isinstance(spec, dict):
-            continue
-        if proj and sanitize_project_name(spec.get("project")) != proj:
-            continue
-        pending_files.append((jf, spec))
-    if not pending_files:
-        return {"launched": 0, "pending": 0, "pacer": peek_webui_launch_pacer(now_fn=now_fn)}
-    pacer = peek_webui_launch_pacer(now_fn=now_fn)
-    if not pacer["ready"]:
-        return {"launched": 0, "pending": len(pending_files), "pacer": pacer}
 
-    jf, spec = pending_files[0]
-    done_dir = qdir / "done"
-    done_dir.mkdir(parents=True, exist_ok=True)
-    item_proj = sanitize_project_name(spec.get("project") or proj)
-    if not item_proj:
-        return {"launched": 0, "pending": len(pending_files), "error": "missing_project"}
+    with FileLock(qdir / ".queue.lock"):
+        pending_files: list[tuple[pathlib.Path, dict[str, Any]]] = []
+        for jf in sorted(qdir.glob("*.json")):
+            spec = read_json(jf, None)
+            if not isinstance(spec, dict):
+                continue
+            if proj and sanitize_project_name(spec.get("project")) != proj:
+                continue
+            pending_files.append((jf, spec))
+        if not pending_files:
+            return {"launched": 0, "pending": 0, "pacer": peek_webui_launch_pacer(now_fn=now_fn)}
+        pacer = peek_webui_launch_pacer(now_fn=now_fn)
+        if not pacer["ready"]:
+            return {"launched": 0, "pending": len(pending_files), "pacer": pacer}
 
-    req = {
-        "text": spec.get("text") or "",
-        "acct": spec.get("acct"),
-        "name": spec.get("name"),
-        "model": spec.get("model") or default_model,
-        "effort": spec.get("effort") or default_effort,
-        "attachments": spec.get("attachments") or [],
-    }
-    res = backend_claim_and_start(
-        item_proj,
-        [req],
-        model=req["model"],
-        effort=req["effort"],
-        max_active_per_acct=int(spec.get("max_active_per_acct") or MAX_WORKERS_PER_ACCOUNT),
-    )
-    out = {"file": jf.name, "project": item_proj, "ts": int(now_fn()), "result": res}
-    atomic_write_json(done_dir / f"{jf.stem}.result.json", out)
-    if jf.exists():
-        jf.replace(done_dir / jf.name)
-    print(
-        f"WEBUI_LAUNCH_QUEUE_LAUNCHED file={jf.name} project={item_proj} "
-        f"ok={bool(res and res[0].get('ok'))} remaining={len(pending_files) - 1}",
-        file=sys.stderr,
-        flush=True,
-    )
-    return {
-        "launched": 1,
-        "pending": len(pending_files) - 1,
-        "result": res,
-        "pacer": peek_webui_launch_pacer(now_fn=now_fn),
-    }
+        done_dir = qdir / "done"
+        done_dir.mkdir(parents=True, exist_ok=True)
+        deferred: list[dict[str, Any]] = []
+
+        for idx, (jf, spec) in enumerate(pending_files):
+            item_proj = sanitize_project_name(spec.get("project") or proj)
+            if not item_proj:
+                out = {"file": jf.name, "project": None, "ts": int(now_fn()), "ok": False, "error": "missing_project"}
+                atomic_write_json(done_dir / f"{jf.stem}.result.json", out)
+                if jf.exists():
+                    jf.replace(done_dir / jf.name)
+                continue
+
+            req = {
+                "text": spec.get("text") or "",
+                "acct": spec.get("acct"),
+                "name": spec.get("name"),
+                "model": spec.get("model") or default_model,
+                "effort": spec.get("effort") or default_effort,
+                "attachments": spec.get("attachments") or [],
+            }
+            res = backend_claim_and_start(
+                item_proj,
+                [req],
+                model=req["model"],
+                effort=req["effort"],
+                max_active_per_acct=int(spec.get("max_active_per_acct") or MAX_WORKERS_PER_ACCOUNT),
+            )
+            first = res[0] if res else None
+            if isinstance(first, dict) and (first.get("blocked") or _is_sorry_or_bot_gate(first.get("send"))):
+                # Keep job queued and propagate bot-gate halt immediately to caller/watcher.
+                raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': first.get('blocked') or first.get('send'), 'file': jf.name})}")
+            retryable, reason = _is_retryable_queue_result(first)
+            if retryable:
+                deferred.append({"file": jf.name, "project": item_proj, "reason": reason, "result": first})
+                # If a specific account/name had no free slot, try later queued entries that may target another account.
+                if reason == "no_unnamed_free_worker_available" and (req.get("acct") is not None or req.get("name")):
+                    continue
+                print(
+                    f"WEBUI_LAUNCH_QUEUE_DEFERRED file={jf.name} project={item_proj} "
+                    f"reason={reason} pending={len(pending_files)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return {
+                    "launched": 0,
+                    "deferred": len(deferred),
+                    "reason": reason,
+                    "pending": len(pending_files),
+                    "result": res,
+                    "pacer": peek_webui_launch_pacer(now_fn=now_fn),
+                }
+
+            out = {"file": jf.name, "project": item_proj, "ts": int(now_fn()), "result": res}
+            atomic_write_json(done_dir / f"{jf.stem}.result.json", out)
+            if jf.exists():
+                jf.replace(done_dir / jf.name)
+            ok_flag = bool(first and first.get("ok"))
+            print(
+                f"WEBUI_LAUNCH_QUEUE_LAUNCHED file={jf.name} project={item_proj} "
+                f"ok={ok_flag} remaining={len(pending_files) - 1}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return {
+                "launched": 1 if ok_flag else 0,
+                "archivedFailed": 0 if ok_flag else 1,
+                "pending": len(pending_files) - 1,
+                "result": res,
+                "pacer": peek_webui_launch_pacer(now_fn=now_fn),
+            }
+
+        return {
+            "launched": 0,
+            "deferred": len(deferred),
+            "reason": deferred[0]["reason"] if deferred else "none_eligible",
+            "pending": len(pending_files),
+            "deferredDetails": deferred,
+            "pacer": peek_webui_launch_pacer(now_fn=now_fn),
+        }
 
 
 def _interleave_by_acct(items: list[Any], acct_fn: Any) -> list[Any]:
@@ -407,13 +488,18 @@ def _interleave_by_acct(items: list[Any], acct_fn: Any) -> list[Any]:
     return ordered
 
 
-def _unclaim_slot_if_empty(acct: int, name: str) -> None:
-    """Release an optimistically claimed ``convId=None`` slot if RPC creation failed."""
+def _unclaim_slot_if_empty(acct: int, name: str, *, lease_token: str | None = None) -> None:
+    """Release an optimistically leased ``convId=None`` slot if RPC creation failed."""
     with state_lock():
         entries = load_sessions_raw()
         for e in entries:
             if int(e["acct"]) == acct and e["name"] == name and not e.get("convId"):
+                if lease_token is not None and e.get("leaseToken") and e.get("leaseToken") != lease_token:
+                    continue
                 e["project"] = None
+                e.pop("reservedUntilTs", None)
+                e.pop("reservedProject", None)
+                e.pop("leaseToken", None)
         save_sessions_raw(entries)
 
 
@@ -441,27 +527,71 @@ def backend_new_worker(
 
     with state_lock():
         existing_entries = load_sessions_raw()
-        active_on_acct = [s for s in existing_entries if int(s["acct"]) == int(acct) and s.get("convId")]
+        now_ts = time.time()
+        active_on_acct = [
+            s for s in existing_entries
+            if int(s["acct"]) == int(acct) and (s.get("convId") or slot_has_active_lease(s, now=now_ts))
+        ]
         if not force and len(active_on_acct) >= MAX_WORKERS_PER_ACCOUNT:
             raise RuntimeError(
-                f"PER_ACCOUNT_WORKER_LIMIT: u/{acct} already has {len(active_on_acct)} active workers "
+                f"PER_ACCOUNT_WORKER_LIMIT: u/{acct} already has {len(active_on_acct)} active/leased workers "
                 f"(hard server limit: {MAX_WORKERS_PER_ACCOUNT} concurrent tasks per account; pass --force to override)."
             )
-        reserved_slot_name = name
-        if not reserved_slot_name:
-            free_on_acct = [
-                s for s in existing_entries
-                if int(s["acct"]) == int(acct) and not s.get("convId") and not s.get("project")
-            ]
-            if free_on_acct:
-                reserved_slot_name = free_on_acct[0]["name"]
 
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
-    reserve_webui_launch_slot(label=f"new-worker:u/{int(acct)}:{reserved_slot_name or 'auto'}")
-    uploaded_attachments = _resolve_attachments_for_acct(int(acct), attachments)
-    js = f"""(async () => {{
+    # Reserve the global 60–120s launch window BEFORE claiming/leasing a FREE slot so
+    # concurrent launchers never race on the same FREE slot during the pacer wait.
+    reserve_webui_launch_slot(label=f"new-worker:u/{int(acct)}:{name or 'auto'}")
+
+    lease_token = uuid.uuid4().hex
+    reserved_slot_name = name
+    leased_slot = False
+    with state_lock():
+        existing_entries = load_sessions_raw()
+        now_ts = time.time()
+        active_on_acct = [
+            s for s in existing_entries
+            if int(s["acct"]) == int(acct) and (s.get("convId") or slot_has_active_lease(s, now=now_ts))
+        ]
+        if not force and len(active_on_acct) >= MAX_WORKERS_PER_ACCOUNT:
+            raise RuntimeError(
+                f"PER_ACCOUNT_WORKER_LIMIT: u/{acct} already has {len(active_on_acct)} active/leased workers "
+                f"(hard server limit: {MAX_WORKERS_PER_ACCOUNT} concurrent tasks per account; pass --force to override)."
+            )
+        chosen_slot: dict[str, Any] | None = None
+        if reserved_slot_name:
+            chosen_slot = next(
+                (s for s in existing_entries if int(s["acct"]) == int(acct) and s["name"] == reserved_slot_name),
+                None,
+            )
+            if chosen_slot is not None and not force:
+                if chosen_slot.get("convId"):
+                    raise RuntimeError(f"SLOT_ALREADY_ACTIVE: u/{acct}:{reserved_slot_name} already has convId={chosen_slot['convId']}")
+                if slot_has_active_lease(chosen_slot, now=now_ts):
+                    raise RuntimeError(f"SLOT_ALREADY_LEASED: u/{acct}:{reserved_slot_name} is leased by another launch")
+        else:
+            free_on_acct = [
+                s for s in existing_entries
+                if int(s["acct"]) == int(acct)
+                and not s.get("convId")
+                and not s.get("project")
+                and not slot_has_active_lease(s, now=now_ts)
+            ]
+            if free_on_acct:
+                chosen_slot = free_on_acct[0]
+                reserved_slot_name = chosen_slot["name"]
+        if chosen_slot is not None and not chosen_slot.get("convId"):
+            chosen_slot["reservedUntilTs"] = now_ts + 240.0
+            chosen_slot["reservedProject"] = proj
+            chosen_slot["leaseToken"] = lease_token
+            save_sessions_raw(existing_entries)
+            leased_slot = True
+
+    try:
+        uploaded_attachments = _resolve_attachments_for_acct(int(acct), attachments)
+        js = f"""(async () => {{
 {GQL_HELPER_JS}
   const send = await gqlSendTaskTurn({{
     acct: {int(acct)},
@@ -488,8 +618,14 @@ def backend_new_worker(
   }}
   return JSON.stringify({{ send, verify }});
 }})()"""
-    res = ab_eval(js, timeout=60, retries=0)
+        res = ab_eval(js, timeout=60, retries=0)
+    except Exception:
+        if leased_slot and reserved_slot_name:
+            _unclaim_slot_if_empty(int(acct), reserved_slot_name, lease_token=lease_token)
+        raise
     if not isinstance(res, dict):
+        if leased_slot and reserved_slot_name:
+            _unclaim_slot_if_empty(int(acct), reserved_slot_name, lease_token=lease_token)
         return {"ok": False, "raw": res}
     send = res.get("send") or {}
     verify = res.get("verify") or {}
@@ -504,6 +640,9 @@ def backend_new_worker(
                 if int(e["acct"]) == int(acct) and e["name"] == worker_name:
                     e["convId"] = str(cid)
                     e["project"] = proj
+                    e.pop("reservedUntilTs", None)
+                    e.pop("reservedProject", None)
+                    e.pop("leaseToken", None)
                     replaced = True
                     break
             if not replaced:
@@ -535,6 +674,8 @@ def backend_new_worker(
             "name": worker_name,
             "project": proj,
         })
+    elif leased_slot and reserved_slot_name:
+        _unclaim_slot_if_empty(int(acct), reserved_slot_name, lease_token=lease_token)
     return {
         "ok": ok,
         "name": worker_name,
@@ -548,13 +689,13 @@ def backend_new_worker(
 
 
 def _is_sorry_or_bot_gate(send: Any) -> bool:
-    """Return True if a GraphQL send response indicates a Google Sorry / CAPTCHA / 429 anti-bot gate."""
+    """Return True if a GraphQL send response indicates a Google Sorry / CAPTCHA / 429 / 503 gate."""
     if not isinstance(send, dict):
         return False
-    if send.get("blocked") or send.get("status") == 429:
+    if send.get("blocked") or send.get("status") in (429, 503):
         return True
     err = str(send.get("errSnippet") or send.get("err") or "").lower()
-    if "<title>sorry" in err or "unusual traffic" in err or "/sorry/index" in err:
+    if "<title>sorry" in err or "unusual traffic" in err or "/sorry/index" in err or "sorry_redirect" in err or "http_503" in err or "http_429" in err:
         return True
     return False
 
@@ -579,24 +720,28 @@ def backend_prompt_batch(
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
 
-    normalized: list[tuple[dict[str, Any], str, str | None, str | None, list[str]]] = []
+    normalized: list[tuple[dict[str, Any], str, str | None, str | None, list[str], str | None]] = []
     for item in jobs:
-        if len(item) >= 5:
-            normalized.append((item[0], item[1], item[2], item[3], list(item[4] or [])))
+        if len(item) >= 6:
+            normalized.append((item[0], item[1], item[2], item[3], list(item[4] or []), item[5]))
+        elif len(item) == 5:
+            normalized.append((item[0], item[1], item[2], item[3], list(item[4] or []), None))
         elif len(item) == 4:
-            normalized.append((item[0], item[1], item[2], item[3], []))
+            normalized.append((item[0], item[1], item[2], item[3], [], None))
         else:
-            normalized.append((item[0], item[1], model, effort, []))
+            normalized.append((item[0], item[1], model, effort, [], None))
     ordered = _interleave_by_acct(normalized, lambda it: it[0]["acct"])
 
     last_acct_ts: dict[int, float] = {}
     rate_limited_accts: set[int] = set()
     results: list[dict[str, Any]] = []
 
-    for i, (tgt, text, j_model, j_effort, j_attachments) in enumerate(ordered):
+    for i, (tgt, text, j_model, j_effort, j_attachments, caller_lease_token) in enumerate(ordered):
         acct = int(tgt["acct"])
         name = str(tgt["name"])
         if acct in rate_limited_accts:
+            if caller_lease_token:
+                _unclaim_slot_if_empty(acct, name, lease_token=caller_lease_token)
             results.append({"name": name, "acct": acct, "convId": tgt.get("convId"), "ok": False, "skipped_1095": True, "error": "skipped_after_acct_1095"})
             continue
         eff_proj = proj or extract_project_from_text(text) or sanitize_project_name(tgt.get("project"))
@@ -604,9 +749,12 @@ def backend_prompt_batch(
         starting_fresh = False
         old_unnamed_cid = None
         cid = tgt.get("convId")
+        lease_token = caller_lease_token or uuid.uuid4().hex
+        lease_ttl_s = max(float(WEBUI_LAUNCH_MAX_INTERVAL_SECS) * 2.0, 300.0) + 180.0
         try:
             with state_lock():
                 entries = load_sessions_raw()
+                now_ts = time.time()
                 slot = next((e for e in entries if int(e["acct"]) == acct and e["name"] == name), None)
                 if slot is not None:
                     cur_owner = sanitize_project_name(slot.get("project"))
@@ -617,26 +765,50 @@ def backend_prompt_batch(
                         )
                     cid = cur_cid
                     if not cur_cid:
+                        if slot_has_active_lease(slot, now=now_ts) and slot.get("leaseToken") != caller_lease_token and not force:
+                            raise RuntimeError(
+                                f"SLOT_ALREADY_LEASED: worker {name} (u/{acct}) is reserved by another launch"
+                            )
                         starting_fresh = True
-                        if eff_proj:
-                            slot["project"] = eff_proj
-                            save_sessions_raw(entries)
+                        slot["reservedUntilTs"] = now_ts + lease_ttl_s
+                        slot["reservedProject"] = eff_proj
+                        slot["leaseToken"] = lease_token
+                        save_sessions_raw(entries)
                     elif eff_proj and not cur_owner:
                         starting_fresh = True
                         old_unnamed_cid = cur_cid
                         slot["convId"] = None
-                        slot["project"] = eff_proj
+                        slot["project"] = None
+                        slot["reservedUntilTs"] = now_ts + lease_ttl_s
+                        slot["reservedProject"] = eff_proj
+                        slot["leaseToken"] = lease_token
                         save_sessions_raw(entries)
                 else:
                     assert_project_ownership(tgt, eff_proj, allow_claim_unnamed=True, force=force)
                     if not cid:
                         starting_fresh = True
+                        entries.append({
+                            "name": name,
+                            "acct": acct,
+                            "convId": None,
+                            "project": None,
+                            "reservedUntilTs": now_ts + lease_ttl_s,
+                            "reservedProject": eff_proj,
+                            "leaseToken": lease_token,
+                        })
+                        save_sessions_raw(entries)
         except Exception as exc:
+            if caller_lease_token:
+                _unclaim_slot_if_empty(acct, name, lease_token=caller_lease_token)
             results.append({"name": name, "acct": acct, "convId": cid, "ok": False, "error": str(exc)})
             continue
 
         if starting_fresh:
-            reserve_webui_launch_slot(label=f"fresh:u/{acct}:{name}")
+            try:
+                reserve_webui_launch_slot(label=f"fresh:u/{acct}:{name}")
+            except Exception:
+                _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
+                raise
         else:
             prev_ts = last_acct_ts.get(acct, 0.0)
             wait_acct = max(1.2, stagger_s) - (time.time() - prev_ts)
@@ -666,7 +838,7 @@ def backend_prompt_batch(
             uploaded_attachments = _resolve_attachments_for_acct(acct, j_attachments)
         except Exception as exc:
             if starting_fresh:
-                _unclaim_slot_if_empty(acct, name)
+                _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
             results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "error": str(exc)})
             continue
         js = f"""(async () => {{
@@ -706,7 +878,7 @@ def backend_prompt_batch(
             res = ab_eval(js, timeout=45, retries=0)
         except Exception as exc:
             if starting_fresh:
-                _unclaim_slot_if_empty(acct, name)
+                _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
             results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "error": str(exc)})
             continue
         last_acct_ts[acct] = time.time()
@@ -714,8 +886,11 @@ def backend_prompt_batch(
         verify = res.get("verify") if isinstance(res, dict) else {}
         if _is_sorry_or_bot_gate(send):
             if starting_fresh:
-                _unclaim_slot_if_empty(acct, name)
+                _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
             results.append({"name": name, "acct": acct, "convId": send_cid, "ok": False, "blocked": send})
+            for rem in ordered[i + 1 :]:
+                if rem[5]:
+                    _unclaim_slot_if_empty(int(rem[0]["acct"]), str(rem[0]["name"]), lease_token=rem[5])
             break
         final_cid = (send or {}).get("convId") or send_cid
         new_req_id = (verify or {}).get("reqId") or (send or {}).get("reqId")
@@ -735,6 +910,9 @@ def backend_prompt_batch(
                         e["convId"] = str(final_cid)
                         if eff_proj:
                             e["project"] = eff_proj
+                        e.pop("reservedUntilTs", None)
+                        e.pop("reservedProject", None)
+                        e.pop("leaseToken", None)
                         updated = True
                         break
                 if not updated:
@@ -773,7 +951,7 @@ def backend_prompt_batch(
                 "thinkingLevel": (verify or {}).get("thinkingLevel"),
             })
         elif starting_fresh:
-            _unclaim_slot_if_empty(acct, name)
+            _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
         if not ok and "1095" in str((send or {}).get("errSnippet") or ""):
             rate_limited_accts.add(acct)
         results.append({
@@ -810,24 +988,29 @@ def backend_claim_and_start(
     proj = sanitize_project_name(project)
     if not proj:
         raise ValueError("claim requires a non-empty --project name")
-    jobs: list[tuple[dict[str, Any], str, str | None, str | None]] = []
+    jobs: list[tuple[dict[str, Any], str, str | None, str | None, list[str], str | None]] = []
     unfilled: list[dict[str, Any]] = []
+    leased_keys: list[tuple[int, str, str]] = []
 
     with state_lock():
         entries = load_sessions_raw()
         convs = load_state().get("convs", {})
+        now_ts = time.time()
+        lease_ttl_s = max(float(WEBUI_LAUNCH_MAX_INTERVAL_SECS) * max(2, len(requests) + 1), 300.0) + 180.0
         active_cnt: dict[int, int] = {}
         for e in entries:
-            if e.get("convId"):
+            if e.get("convId") or slot_has_active_lease(e, now=now_ts):
                 a = int(e["acct"])
                 active_cnt[a] = active_cnt.get(a, 0) + 1
         used_slots: set[tuple[int, str]] = set()
+        entries_dirty = False
 
-        def pick_free(want_acct: int | None, want_name: str | None) -> dict[str, Any] | None:
+        def pick_free(want_acct: int | None, want_name: str | None) -> tuple[dict[str, Any], str | None] | None:
+            nonlocal entries_dirty
             cands = []
             for e in entries:
                 key = (int(e["acct"]), str(e["name"]))
-                if key in used_slots or e.get("project"):
+                if key in used_slots or e.get("project") or slot_has_active_lease(e, now=now_ts):
                     continue
                 if want_name and e["name"] != want_name:
                     continue
@@ -846,9 +1029,16 @@ def backend_claim_and_start(
             cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
             chosen = cands[0][4]
             used_slots.add((int(chosen["acct"]), str(chosen["name"])))
+            tok: str | None = None
             if not chosen.get("convId"):
                 active_cnt[int(chosen["acct"])] = active_cnt.get(int(chosen["acct"]), 0) + 1
-            return dict(chosen)
+                tok = uuid.uuid4().hex
+                chosen["reservedUntilTs"] = now_ts + lease_ttl_s
+                chosen["reservedProject"] = proj
+                chosen["leaseToken"] = tok
+                entries_dirty = True
+                leased_keys.append((int(chosen["acct"]), str(chosen["name"]), tok))
+            return (dict(chosen), tok)
 
         for idx, req in enumerate(requests):
             want_acct = int(req["acct"]) if req.get("acct") is not None else None
@@ -857,17 +1047,26 @@ def backend_claim_and_start(
             if not txt.strip():
                 unfilled.append({"index": idx, "ok": False, "error": "empty_prompt"})
                 continue
-            slot = pick_free(want_acct, want_name)
-            if slot is None:
+            picked = pick_free(want_acct, want_name)
+            if picked is None:
                 unfilled.append({"index": idx, "ok": False, "error": "no_unnamed_free_worker_available", "acct": want_acct, "name": want_name})
                 continue
-            jobs.append((slot, txt, req.get("model", model), req.get("effort", effort), req.get("attachments") or []))
+            slot, tok = picked
+            jobs.append((slot, txt, req.get("model", model), req.get("effort", effort), req.get("attachments") or [], tok))
 
-    started = (
-        backend_prompt_batch(jobs, stagger_s=stagger_s, model=model, effort=effort, project=proj)
-        if jobs
-        else []
-    )
+        if entries_dirty:
+            save_sessions_raw(entries)
+
+    try:
+        started = (
+            backend_prompt_batch(jobs, stagger_s=stagger_s, model=model, effort=effort, project=proj)
+            if jobs
+            else []
+        )
+    except Exception:
+        for a, n, tok in leased_keys:
+            _unclaim_slot_if_empty(a, n, lease_token=tok)
+        raise
     return started + unfilled
 
 
@@ -1049,105 +1248,106 @@ def drain_dispatch_queue(
     done_dir = qdir / "done"
     done_dir.mkdir(parents=True, exist_ok=True)
     processed: list[dict[str, Any]] = []
-    for jf in sorted(qdir.glob("*.json")):
-        try:
-            spec = json.loads(jf.read_text())
-        except Exception as exc:
-            print(f"DISPATCH_QUEUE_BAD_JSON file={jf.name}: {exc}", file=sys.stderr, flush=True)
-            continue
-        job_proj = sanitize_project_name(spec.get("project") or project)
-        out: dict[str, Any] = {"file": jf.name, "ts": int(time.time()), "project": job_proj}
-        try:
-            ack_targets = spec.get("ack") or []
-            if ack_targets:
-                targets = [resolve_target(t) for t in ack_targets]
-                if job_proj:
-                    for t in targets:
-                        assert_project_ownership(t, job_proj, allow_claim_unnamed=True)
-                scan = backend_scan(targets, spacing_ms=120)
-                acked = []
-                for r in scan:
-                    if r.get("respId"):
-                        mark_acked(r["acct"], r["convId"], r["respId"], r["name"])
-                        acked.append({"name": r["name"], "respId": r["respId"]})
-                out["acked"] = acked
-            release_targets = spec.get("release") or []
-            if release_targets:
-                targets = [resolve_target(t) for t in release_targets]
-                out["released"] = backend_release_workers(
-                    targets,
-                    project=job_proj,
-                    delete_remote=bool(spec.get("delete_remote", True)),
-                )
-                if spec.get("wipe_if_empty") and job_proj:
-                    rel_accts = sorted({int(t["acct"]) for t in targets})
-                    out["wiped_vms"] = [
-                        backend_wipe_account_vm(a, project=job_proj, model=default_model, effort=default_effort)
-                        for a in rel_accts
-                    ]
-            wipe_accts = spec.get("wipe_vm") or []
-            if wipe_accts:
-                if not job_proj:
-                    raise RuntimeError("dispatch queue 'wipe_vm' requires 'project' (or watcher --project)")
-                out.setdefault("wiped_vms", []).extend(
-                    backend_wipe_account_vm(int(a), project=job_proj, model=default_model, effort=default_effort)
-                    for a in wipe_accts
-                )
-            claim_reqs = spec.get("claim") or []
-            if claim_reqs:
-                if not job_proj:
-                    raise RuntimeError("dispatch queue 'claim' requires 'project' (or watcher --project)")
-                out["queued_claims"] = enqueue_webui_launch(
-                    job_proj,
-                    claim_reqs,
-                    model=default_model,
-                    effort=default_effort,
-                    max_active_per_acct=int(spec.get("max_active_per_acct", MAX_WORKERS_PER_ACCOUNT)),
-                )
-                out["claimed"] = drain_webui_launch_queue(
-                    project=job_proj,
-                    default_model=default_model,
-                    default_effort=default_effort,
-                )
-            prompts = spec.get("prompts") or []
-            if prompts:
-                jobs = []
-                for entry in prompts:
-                    tgt = resolve_target(entry["target"])
-                    if entry.get("continue"):
-                        text = DEFAULT_CONTINUE_PROMPT
-                    elif entry.get("file"):
-                        text = pathlib.Path(entry["file"]).read_text()
-                    else:
-                        text = str(entry["text"])
-                    jobs.append((tgt, text, entry.get("model", default_model), entry.get("effort", default_effort), entry.get("attachments") or []))
-                out["prompted"] = backend_prompt_batch(
-                    jobs,
-                    stagger_s=float(spec.get("stagger_s", 1.1)),
-                    model=default_model,
-                    effort=default_effort,
-                    project=job_proj,
-                )
-            if spec.get("sync_panel"):
-                out["sync_panel"] = push_hydrated_state_to_panel(
-                    project=job_proj,
-                    include_free=True,
-                    force_target=(job_proj is None),
-                    replace=(job_proj is None),
-                )
-            out["ok"] = True
-        except Exception as exc:
-            out["ok"] = False
-            out["err"] = str(exc)
-        (done_dir / f"{jf.stem}.result.json").write_text(json.dumps(out, indent=2) + "\n")
-        if jf.exists():
-            jf.replace(done_dir / jf.name)
-        print(
-            f"DISPATCH_QUEUE_DONE file={jf.name} project={job_proj} ok={out.get('ok')} "
-            f"acked={len(out.get('acked') or [])} claimed={len(out.get('claimed') or [])} "
-            f"prompted={len(out.get('prompted') or [])} released={len(out.get('released') or [])}",
-            file=sys.stderr,
-            flush=True,
-        )
-        processed.append(out)
+    with FileLock(qdir / ".dispatch.lock"):
+        for jf in sorted(qdir.glob("*.json")):
+            try:
+                spec = json.loads(jf.read_text())
+            except Exception as exc:
+                print(f"DISPATCH_QUEUE_BAD_JSON file={jf.name}: {exc}", file=sys.stderr, flush=True)
+                continue
+            job_proj = sanitize_project_name(spec.get("project") or project)
+            out: dict[str, Any] = {"file": jf.name, "ts": int(time.time()), "project": job_proj}
+            try:
+                ack_targets = spec.get("ack") or []
+                if ack_targets:
+                    targets = [resolve_target(t) for t in ack_targets]
+                    if job_proj:
+                        for t in targets:
+                            assert_project_ownership(t, job_proj, allow_claim_unnamed=True)
+                    scan = backend_scan(targets, spacing_ms=120)
+                    acked = []
+                    for r in scan:
+                        if r.get("respId"):
+                            mark_acked(r["acct"], r["convId"], r["respId"], r["name"])
+                            acked.append({"name": r["name"], "respId": r["respId"]})
+                    out["acked"] = acked
+                release_targets = spec.get("release") or []
+                if release_targets:
+                    targets = [resolve_target(t) for t in release_targets]
+                    out["released"] = backend_release_workers(
+                        targets,
+                        project=job_proj,
+                        delete_remote=bool(spec.get("delete_remote", True)),
+                    )
+                    if spec.get("wipe_if_empty") and job_proj:
+                        rel_accts = sorted({int(t["acct"]) for t in targets})
+                        out["wiped_vms"] = [
+                            backend_wipe_account_vm(a, project=job_proj, model=default_model, effort=default_effort)
+                            for a in rel_accts
+                        ]
+                wipe_accts = spec.get("wipe_vm") or []
+                if wipe_accts:
+                    if not job_proj:
+                        raise RuntimeError("dispatch queue 'wipe_vm' requires 'project' (or watcher --project)")
+                    out.setdefault("wiped_vms", []).extend(
+                        backend_wipe_account_vm(int(a), project=job_proj, model=default_model, effort=default_effort)
+                        for a in wipe_accts
+                    )
+                claim_reqs = spec.get("claim") or []
+                if claim_reqs:
+                    if not job_proj:
+                        raise RuntimeError("dispatch queue 'claim' requires 'project' (or watcher --project)")
+                    out["queued_claims"] = enqueue_webui_launch(
+                        job_proj,
+                        claim_reqs,
+                        model=default_model,
+                        effort=default_effort,
+                        max_active_per_acct=int(spec.get("max_active_per_acct", MAX_WORKERS_PER_ACCOUNT)),
+                    )
+                    out["claimed"] = drain_webui_launch_queue(
+                        project=job_proj,
+                        default_model=default_model,
+                        default_effort=default_effort,
+                    )
+                prompts = spec.get("prompts") or []
+                if prompts:
+                    jobs = []
+                    for entry in prompts:
+                        tgt = resolve_target(entry["target"])
+                        if entry.get("continue"):
+                            text = DEFAULT_CONTINUE_PROMPT
+                        elif entry.get("file"):
+                            text = pathlib.Path(entry["file"]).read_text()
+                        else:
+                            text = str(entry["text"])
+                        jobs.append((tgt, text, entry.get("model", default_model), entry.get("effort", default_effort), entry.get("attachments") or []))
+                    out["prompted"] = backend_prompt_batch(
+                        jobs,
+                        stagger_s=float(spec.get("stagger_s", 1.1)),
+                        model=default_model,
+                        effort=default_effort,
+                        project=job_proj,
+                    )
+                if spec.get("sync_panel"):
+                    out["sync_panel"] = push_hydrated_state_to_panel(
+                        project=job_proj,
+                        include_free=True,
+                        force_target=(job_proj is None),
+                        replace=(job_proj is None),
+                    )
+                out["ok"] = True
+            except Exception as exc:
+                out["ok"] = False
+                out["err"] = str(exc)
+            (done_dir / f"{jf.stem}.result.json").write_text(json.dumps(out, indent=2) + "\n")
+            if jf.exists():
+                jf.replace(done_dir / jf.name)
+            print(
+                f"DISPATCH_QUEUE_DONE file={jf.name} project={job_proj} ok={out.get('ok')} "
+                f"acked={len(out.get('acked') or [])} claimed={len(out.get('claimed') or [])} "
+                f"prompted={len(out.get('prompted') or [])} released={len(out.get('released') or [])}",
+                file=sys.stderr,
+                flush=True,
+            )
+            processed.append(out)
     return processed

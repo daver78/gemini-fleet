@@ -175,6 +175,110 @@ class ResourcesAndColabTests(unittest.TestCase):
         self.assertEqual(compute[0]["kind"], "WORKING")
         self.assertIn("RUNNING:764", compute[0]["statusLine"])
 
+    def test_colab_detached_reaper_does_not_depend_on_local_ppid_and_probes_remote_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prof_dir = pathlib.Path(td) / "gemini0"
+            prof_dir.mkdir()
+            (prof_dir / "sessions.json").write_text('{"hm_det": {"name": "hm_det"}}', encoding="utf-8")
+            old_ts = int(colab_mod.time.time()) - 300
+            fake_act = {
+                "gemini0:hm_det": {
+                    "profile": "gemini0",
+                    "session": "hm_det",
+                    "busy": True,
+                    "detached": True,
+                    "pid": None,
+                    "remotePid": 4242,
+                    "lastActiveTs": old_ts,
+                    "statusLine": "Detached job active (PID=4242)",
+                }
+            }
+            stop_calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kw: object) -> mock.Mock:
+                stop_calls.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(colab_mod, "colab_list_sessions", side_effect=lambda p: ["hm_det"] if p == prof_dir else []),
+                mock.patch.object(colab_mod, "load_active_workers", return_value={}),
+                mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
+                mock.patch.object(colab_mod, "load_colab_activity", return_value=fake_act),
+                mock.patch.object(colab_mod, "colab_probe_remote_pid", return_value=True) as m_probe,
+                mock.patch.object(colab_mod, "touch_colab_activity"),
+                mock.patch.object(colab_mod, "record_worker_state"),
+                mock.patch.object(colab_mod.subprocess, "run", side_effect=fake_run),
+            ):
+                stopped = colab_mod.reap_idle_colab_vms([prof_dir], idle_secs=60, force_stop=False, push_panel=False)
+                self.assertEqual(stopped, [])
+                self.assertEqual(stop_calls, [])
+                m_probe.assert_called_once_with(prof_dir, "hm_det", 4242)
+
+            # Once remote PID exits, reaper stops the idle VM cleanly.
+            with (
+                mock.patch.object(colab_mod, "colab_list_sessions", side_effect=lambda p: ["hm_det"] if p == prof_dir else []),
+                mock.patch.object(colab_mod, "load_active_workers", return_value={}),
+                mock.patch.object(colab_mod, "scan_live_cli_processes", return_value={}),
+                mock.patch.object(colab_mod, "load_colab_activity", return_value=fake_act),
+                mock.patch.object(colab_mod, "colab_probe_remote_pid", return_value=False),
+                mock.patch.object(colab_mod, "drop_colab_activity"),
+                mock.patch.object(colab_mod.subprocess, "run", side_effect=fake_run),
+            ):
+                stopped2 = colab_mod.reap_idle_colab_vms([prof_dir], idle_secs=60, force_stop=False, push_panel=False)
+                self.assertEqual([s["session"] for s in stopped2], ["hm_det"])
+
+    def test_refresh_panel_resources_swallows_timeout(self) -> None:
+        with (
+            mock.patch.object(colab_mod.subprocess, "run", side_effect=colab_mod.subprocess.TimeoutExpired(cmd="panel", timeout=35)),
+            mock.patch.object(colab_mod, "PANEL_REFRESH_STAMP_FILE", pathlib.Path(tempfile.gettempdir()) / "test_panel_timeout.ts"),
+        ):
+            # Must NOT raise TimeoutExpired
+            colab_mod._refresh_panel_resources(async_bg=False)
+
+    def test_cmd_dispatch_queues_multi_web_jobs_without_60s_timeout_crash(self) -> None:
+        import argparse
+        import json
+        from gemini_fleet.backend import dispatch as gf_disp
+        from gemini_fleet.resources import runners as runners_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            jobs_f = pathlib.Path(td) / "jobs.json"
+            jobs_f.write_text(json.dumps([
+                {"id": "j1", "prompt": "Task 1"},
+                {"id": "j2", "prompt": "Task 2"},
+            ]), encoding="utf-8")
+            fake_survey = {
+                "prioritySummary": {
+                    "tier1_webUltraAccounts": 2,
+                    "tier2a_piApiKeyReady": [],
+                    "tier2b_piOAuthReady": [],
+                    "tier3_agyQuotaReady": [],
+                },
+                "envGeminiApiKey": False,
+            }
+            fake_free = json.dumps([{"name": "u0_1"}, {"name": "u2_1"}])
+            args = argparse.Namespace(
+                jobs=str(jobs_f),
+                skip_web=False,
+                max_queue_per_profile=1,
+                dry_run=False,
+                max_parallel=4,
+                cwd=None,
+                project="zed",
+            )
+            with (
+                mock.patch.object(runners_mod, "run_survey", return_value=fake_survey),
+                mock.patch.object(runners_mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=fake_free)) as m_sub,
+                mock.patch.object(gf_disp, "enqueue_webui_launch", return_value=[{"ok": True, "queuedFile": "a.json"}, {"ok": True, "queuedFile": "b.json"}]) as m_enq,
+                mock.patch.object(gf_disp, "drain_webui_launch_queue", return_value={"launched": 1, "pending": 1}) as m_drain,
+            ):
+                rc = runners_mod.cmd_dispatch(args)
+            self.assertEqual(rc, 0)
+            m_enq.assert_called_once()
+            m_drain.assert_called_once()
+            # Only list-free used subprocess.run (no 60s parallel prompt subprocess storm)
+            self.assertEqual(m_sub.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

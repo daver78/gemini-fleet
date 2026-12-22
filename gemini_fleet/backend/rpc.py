@@ -124,10 +124,11 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
             r for r in data
             if "SORRY_REDIRECT" in str(r.get("err") or "")
             or "HTTP_429" in str(r.get("err") or "")
-            or r.get("status") == 429
+            or "HTTP_503" in str(r.get("err") or "")
+            or r.get("status") in (429, 503)
         ]
         if sorry_hits:
-            raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': 'sorry_or_429_mid_scan', 'sample': sorry_hits[0]})}")
+            raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': 'sorry_429_or_503_mid_scan', 'sample': sorry_hits[0]})}")
         fetch_errs = sum(1 for r in data if "Failed to fetch" in str(r.get("err") or ""))
         all_results.extend(data)
         if fetch_errs >= max(2, len(data) // 2):
@@ -505,7 +506,8 @@ def backend_audit_effort(items: list[dict[str, Any]] | None = None) -> list[dict
     return res if isinstance(res, list) else [{"raw": res}]
 
 
-_ATTACHMENT_BLOB_CACHE: dict[tuple[int, str, str], dict[str, Any]] = {}
+ATTACHMENT_BLOB_CACHE_TTL_SECS = 1800.0
+_ATTACHMENT_BLOB_CACHE: dict[tuple[int, str, str], tuple[float, dict[str, Any]]] = {}
 
 _CODE_EXTS = frozenset({
     ".c", ".cc", ".cpp", ".cs", ".diff", ".go", ".h", ".hpp", ".java", ".js",
@@ -542,6 +544,8 @@ def backend_upload_attachment(
     *,
     chunk_bytes: int = 2 * 1024 * 1024,
     use_cache: bool = True,
+    cache_ttl_s: float = ATTACHMENT_BLOB_CACHE_TTL_SECS,
+    now_fn: Any = time.time,
 ) -> dict[str, Any]:
     """Upload a local file via Gemini's Scotty resumable upload protocol and return its GraphQL attachment spec.
 
@@ -560,8 +564,12 @@ def backend_upload_attachment(
     file_name = p.name
     mime_type, file_type = infer_attachment_mime_and_type(p)
     cache_key = (int(acct), sha256, file_name)
+    now_ts = float(now_fn())
     if use_cache and cache_key in _ATTACHMENT_BLOB_CACHE:
-        return dict(_ATTACHMENT_BLOB_CACHE[cache_key])
+        exp_ts, cached_att = _ATTACHMENT_BLOB_CACHE[cache_key]
+        if now_ts < exp_ts:
+            return dict(cached_att)
+        _ATTACHMENT_BLOB_CACHE.pop(cache_key, None)
 
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
@@ -576,6 +584,8 @@ def backend_upload_attachment(
   }}));
 }})()"""
     start_res = ab_eval(start_js, timeout=30, retries=0)
+    if isinstance(start_res, dict) and start_res.get("blocked"):
+        raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': start_res.get('blocked'), 'phase': 'scotty_start', 'acct': int(acct)})}")
     if not isinstance(start_res, dict) or not start_res.get("ok") or not start_res.get("sessionUrl"):
         raise RuntimeError(f"SCOTTY_START_FAILED (u/{acct} {file_name}): {start_res}")
     session_url = str(start_res["sessionUrl"])
@@ -597,6 +607,8 @@ def backend_upload_attachment(
   }}));
 }})()"""
         cres = ab_eval(chunk_js, timeout=60, retries=0)
+        if isinstance(cres, dict) and cres.get("blocked"):
+            raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': cres.get('blocked'), 'phase': 'scotty_chunk', 'acct': int(acct), 'offset': offset})}")
         if not isinstance(cres, dict) or not cres.get("ok"):
             raise RuntimeError(f"SCOTTY_CHUNK_FAILED (u/{acct} {file_name} offset={offset}): {cres}")
         offset += len(chunk)
@@ -615,6 +627,6 @@ def backend_upload_attachment(
             "blobId": str(blob_id),
         },
     }
-    if use_cache:
-        _ATTACHMENT_BLOB_CACHE[cache_key] = dict(attachment)
+    if use_cache and cache_ttl_s > 0:
+        _ATTACHMENT_BLOB_CACHE[cache_key] = (float(now_fn()) + float(cache_ttl_s), dict(attachment))
     return attachment

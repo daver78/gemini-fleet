@@ -109,6 +109,8 @@ GQL_HELPER_JS = r"""
         signal: AbortSignal.timeout(15000),
       });
       if (resp.type === 'opaqueredirect') throw new Error('SORRY_REDIRECT');
+      if (resp.status === 429) throw new Error('HTTP_429');
+      if (resp.status === 503) throw new Error('HTTP_503');
       if ((resp.status === 400 || resp.status === 403) && attempt === 0) {
         xsrf = await getGqlXsrf(acct, true);
         continue;
@@ -267,6 +269,10 @@ GQL_HELPER_JS = r"""
           clearTimeout(hardTimer);
           return { ok: false, blocked: 'sorry_redirect' };
         }
+        if (resp.status === 429 || resp.status === 503) {
+          clearTimeout(hardTimer);
+          return { ok: false, status: resp.status, blocked: `http_${resp.status}` };
+        }
         if ((resp.status === 400 || resp.status === 403) && attempt === 0) {
           clearTimeout(hardTimer);
           xsrf = await getGqlXsrf(acct, true);
@@ -400,6 +406,7 @@ ACCOUNT_CTX_HELPER_JS = r"""
       });
       if (resp.type === 'opaqueredirect') throw new Error('SORRY_REDIRECT');
       if (resp.status === 429) throw new Error('HTTP_429');
+      if (resp.status === 503) throw new Error('HTTP_503');
       const text = await resp.text();
       return { status: resp.status, text };
     };
@@ -441,12 +448,20 @@ SCOTTY_UPLOAD_HELPER_JS = r"""
         signal: AbortSignal.timeout(12000),
       });
       if (resp.type === 'opaqueredirect') throw new Error('SORRY_REDIRECT');
+      if (resp.status === 429) throw new Error('HTTP_429');
+      if (resp.status === 503) throw new Error('HTTP_503');
+      if (!resp.ok) throw new Error(`scotty_cfg_http_${resp.status}_u${acct}`);
       const html = await resp.text();
       const mFeed = html.match(/"qKIAYe":"([^"]+)"/);
       const mPctx = html.match(/"Ylro7b":"([^"]+)"/);
       const mUrl = html.match(/"h1eoVe":"([^"]+)"/);
-      feed = mFeed ? mFeed[1] : (window.WIZ_global_data?.qKIAYe || null);
-      privacyContext = mPctx ? mPctx[1] : (window.WIZ_global_data?.Ylro7b || '');
+      if (acct === 0) {
+        feed = mFeed ? mFeed[1] : (window.WIZ_global_data?.qKIAYe || null);
+        privacyContext = mPctx ? mPctx[1] : (window.WIZ_global_data?.Ylro7b || '');
+      } else {
+        feed = mFeed ? mFeed[1] : null;
+        privacyContext = mPctx ? mPctx[1] : '';
+      }
       uploadUrl = mUrl ? mUrl[1].replace(/\\u002F/gi, '/') : 'https://push.clients6.google.com/upload/';
     }
     if (!feed) throw new Error(`missing_scotty_feed_u${acct}`);
@@ -474,8 +489,15 @@ SCOTTY_UPLOAD_HELPER_JS = r"""
       method: 'POST',
       headers,
       credentials: 'include',
+      redirect: 'manual',
       signal: AbortSignal.timeout(20000),
     });
+    if (resp.type === 'opaqueredirect') {
+      return { ok: false, blocked: 'sorry_redirect' };
+    }
+    if (resp.status === 429 || resp.status === 503) {
+      return { ok: false, status: resp.status, blocked: `http_${resp.status}` };
+    }
     if (!resp.ok) {
       return { ok: false, status: resp.status, body: (await resp.text()).slice(0, 400) };
     }
@@ -495,8 +517,15 @@ SCOTTY_UPLOAD_HELPER_JS = r"""
       },
       body: bytes,
       credentials: 'include',
+      redirect: 'manual',
       signal: AbortSignal.timeout(45000),
     });
+    if (resp.type === 'opaqueredirect') {
+      return { ok: false, blocked: 'sorry_redirect' };
+    }
+    if (resp.status === 429 || resp.status === 503) {
+      return { ok: false, status: resp.status, blocked: `http_${resp.status}` };
+    }
     const txt = await resp.text();
     if (!resp.ok) {
       return { ok: false, status: resp.status, body: txt.slice(0, 400) };
