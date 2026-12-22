@@ -175,20 +175,56 @@ def build_account_janitor_prompt(acct: int) -> str:
     )
 
 
-def peek_webui_launch_pacer(*, now_fn: Any = time.time) -> dict[str, Any]:
-    """Return current global Web UI new-session launch timer state without mutating it."""
+def _pacer_acct_map(rec: Any) -> dict[str, dict[str, Any]]:
+    """Extract normalized ``byAcct`` map from ``webui_launch_pacer.json`` (tolerating legacy flat schema)."""
+    if not isinstance(rec, dict):
+        return {}
+    raw = rec.get("byAcct")
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+    return {}
+
+
+def peek_webui_launch_pacer(*, acct: int | None = None, now_fn: Any = time.time) -> dict[str, Any]:
+    """Return current per-account Web UI new-session launch timer state without mutating it.
+
+    Enforces ``>= 180s`` (3 minutes) between launches *within* the same Ultra account while
+    allowing different Ultra accounts (``u/0``, ``u/2``, ...) to launch in parallel with zero delay.
+    """
     now = float(now_fn())
     rec = read_json(WEBUI_LAUNCH_PACER_FILE, {})
-    if not isinstance(rec, dict):
-        rec = {}
-    next_allowed = float(rec.get("nextAllowedTs") or 0.0)
-    wait_s = max(0.0, next_allowed - now)
+    by_acct = _pacer_acct_map(rec)
+    if acct is not None:
+        key = str(int(acct))
+        arec = by_acct.get(key) or {}
+        next_allowed = float(arec.get("nextAllowedTs") or 0.0)
+        wait_s = max(0.0, next_allowed - now)
+        return {
+            "acct": int(acct),
+            "ready": wait_s <= 0.0,
+            "waitSecs": round(wait_s, 2),
+            "nextAllowedTs": next_allowed,
+            "lastScheduledTs": float(arec.get("lastScheduledTs") or 0.0),
+            "lastGapSecs": float(arec.get("nextGapSecs") or 0.0),
+            "minIntervalSecs": WEBUI_LAUNCH_MIN_INTERVAL_SECS,
+            "maxIntervalSecs": WEBUI_LAUNCH_MAX_INTERVAL_SECS,
+        }
+
+    acct_summary: dict[str, dict[str, Any]] = {}
+    for k, arec in sorted(by_acct.items(), key=lambda kv: (0, int(kv[0])) if kv[0].isdigit() else (1, kv[0])):
+        na = float(arec.get("nextAllowedTs") or 0.0)
+        ws = max(0.0, na - now)
+        acct_summary[k] = {
+            "ready": ws <= 0.0,
+            "waitSecs": round(ws, 2),
+            "nextAllowedTs": na,
+            "lastScheduledTs": float(arec.get("lastScheduledTs") or 0.0),
+            "lastGapSecs": float(arec.get("nextGapSecs") or 0.0),
+        }
     return {
-        "ready": wait_s <= 0.0,
-        "waitSecs": round(wait_s, 2),
-        "nextAllowedTs": next_allowed,
-        "lastScheduledTs": float(rec.get("lastScheduledTs") or 0.0),
-        "lastGapSecs": float(rec.get("nextGapSecs") or 0.0),
+        "scope": "per_account",
+        "ready": True,
+        "byAcct": acct_summary,
         "minIntervalSecs": WEBUI_LAUNCH_MIN_INTERVAL_SECS,
         "maxIntervalSecs": WEBUI_LAUNCH_MAX_INTERVAL_SECS,
     }
@@ -196,6 +232,7 @@ def peek_webui_launch_pacer(*, now_fn: Any = time.time) -> dict[str, Any]:
 
 def reserve_webui_launch_slot(
     *,
+    acct: int | None = None,
     min_interval_s: float | None = None,
     max_interval_s: float | None = None,
     sleep_fn: Any = time.sleep,
@@ -203,52 +240,65 @@ def reserve_webui_launch_slot(
     rand_fn: Any = random.uniform,
     label: str = "",
 ) -> dict[str, Any]:
-    """Enforce a cross-process random ``[60s, 120s]`` timer interval between ANY two new Web UI sessions.
+    """Enforce a cross-process ``>= 180s`` (random ``[180s, 210s]``) interval WITHIN each Ultra account.
 
-    Reserves a sequential FIFO slot in ``WEBUI_LAUNCH_PACER_FILE`` under an exclusive POSIX lock,
-    schedules the next slot ``U[min_interval_s, max_interval_s]`` seconds later, releases the lock,
-    and sleeps until this caller's scheduled launch timestamp.
+    Different Ultra accounts (e.g. ``u/0``, ``u/2``, ``u/3``) have independent pacer slots and
+    launch in parallel with zero wait between accounts. Within the same account, callers reserve
+    sequential FIFO slots under ``webui_launch_lock()``, release the lock, and sleep until their
+    scheduled launch timestamp.
     """
     lo = WEBUI_LAUNCH_MIN_INTERVAL_SECS if min_interval_s is None else float(min_interval_s)
     hi = WEBUI_LAUNCH_MAX_INTERVAL_SECS if max_interval_s is None else float(max_interval_s)
     if min_interval_s is None:
-        lo = max(60.0, lo)
+        lo = max(180.0, lo)
     if hi < lo:
         hi = lo
+    acct_key = str(int(acct)) if acct is not None else "global"
 
     with webui_launch_lock():
         now = float(now_fn())
         rec = read_json(WEBUI_LAUNCH_PACER_FILE, {})
         if not isinstance(rec, dict):
             rec = {}
-        prev_next = float(rec.get("nextAllowedTs") or 0.0)
+        by_acct = _pacer_acct_map(rec)
+        arec = by_acct.get(acct_key) or {}
+        prev_next = float(arec.get("nextAllowedTs") or 0.0)
         scheduled_ts = max(now, prev_next)
         wait_s = max(0.0, scheduled_ts - now)
         gap_s = float(rand_fn(lo, hi))
         next_allowed = scheduled_ts + gap_s
+        by_acct[acct_key] = {
+            "lastScheduledTs": scheduled_ts,
+            "nextAllowedTs": next_allowed,
+            "nextGapSecs": round(gap_s, 3),
+            "minIntervalSecs": lo,
+            "maxIntervalSecs": hi,
+            "lastLabel": label,
+            "updatedTs": int(now),
+        }
         atomic_write_json(
             WEBUI_LAUNCH_PACER_FILE,
             {
-                "lastScheduledTs": scheduled_ts,
-                "nextAllowedTs": next_allowed,
-                "nextGapSecs": round(gap_s, 3),
+                "scope": "per_account",
+                "byAcct": by_acct,
                 "minIntervalSecs": lo,
                 "maxIntervalSecs": hi,
-                "lastLabel": label,
                 "updatedTs": int(now),
             },
         )
 
     if wait_s > 0.0:
         tag = f" ({label})" if label else ""
+        acct_tag = f"u/{acct_key}" if acct is not None else "global"
         print(
-            f"[webui-launch-pacer] waiting {wait_s:.1f}s before launching new Web UI session{tag} "
-            f"(random next gap={gap_s:.1f}s in [{lo:.0f}s, {hi:.0f}s])",
+            f"[webui-launch-pacer] waiting {wait_s:.1f}s before launching new Web UI session on {acct_tag}{tag} "
+            f"(next same-account gap={gap_s:.1f}s in [{lo:.0f}s, {hi:.0f}s]; other accounts unaffected)",
             file=sys.stderr,
             flush=True,
         )
         sleep_fn(wait_s)
     return {
+        "acct": int(acct) if acct is not None else None,
         "waitedSecs": round(wait_s, 3),
         "scheduledTs": scheduled_ts,
         "nextAllowedTs": next_allowed,
@@ -352,6 +402,56 @@ def _is_retryable_queue_result(item: dict[str, Any] | None) -> tuple[bool, str]:
     return (True, err or "transient_send_failure")
 
 
+def _resolve_queued_job_target_acct(spec: dict[str, Any], launched_accts: set[int], now_fn: Any) -> tuple[int | None, bool]:
+    """Determine target account for a queued launch spec and whether its per-account 3m pacer is ready.
+
+    Returns ``(resolved_acct, is_ready)``. When ``spec`` specifies no account/name, picks the
+    least-loaded free account whose per-account pacer is ready and not yet launched this cycle.
+    """
+    if spec.get("acct") is not None:
+        a = int(spec["acct"])
+        if a in launched_accts:
+            return (a, False)
+        return (a, bool(peek_webui_launch_pacer(acct=a, now_fn=now_fn)["ready"]))
+    if spec.get("name"):
+        entries = load_sessions_raw()
+        slot = next((e for e in entries if e["name"] == str(spec["name"])), None)
+        if slot is not None:
+            a = int(slot["acct"])
+            if a in launched_accts:
+                return (a, False)
+            return (a, bool(peek_webui_launch_pacer(acct=a, now_fn=now_fn)["ready"]))
+        return (None, True)
+    # Wildcard account: find any free unleased slot whose account pacer is ready right now.
+    entries = load_sessions_raw()
+    now = float(now_fn())
+    max_per = int(spec.get("max_active_per_acct") or MAX_WORKERS_PER_ACCOUNT)
+    active_cnt: dict[int, int] = {}
+    free_accts: set[int] = set()
+    for e in entries:
+        a = int(e["acct"])
+        if e.get("convId") or slot_has_active_lease(e, now=now):
+            active_cnt[a] = active_cnt.get(a, 0) + 1
+        elif not e.get("project"):
+            free_accts.add(a)
+    if not free_accts:
+        # No tracked free slots in sessions.json — let backend_claim_and_start decide (supports mocked tests too)
+        pacer_all = peek_webui_launch_pacer(now_fn=now_fn)
+        by_a = pacer_all.get("byAcct") or {}
+        if by_a and all(not v.get("ready") for v in by_a.values()):
+            return (None, False)
+        return (None, True)
+    ready_accts = [
+        a for a in sorted(free_accts, key=lambda x: (active_cnt.get(x, 0), x))
+        if a not in launched_accts
+        and active_cnt.get(a, 0) < max_per
+        and bool(peek_webui_launch_pacer(acct=a, now_fn=now_fn)["ready"])
+    ]
+    if not ready_accts:
+        return (None, False)
+    return (ready_accts[0], True)
+
+
 def drain_webui_launch_queue(
     *,
     project: str | None = None,
@@ -360,7 +460,7 @@ def drain_webui_launch_queue(
     queue_dir: pathlib.Path | str | None = None,
     now_fn: Any = time.time,
 ) -> dict[str, Any]:
-    """Launch AT MOST ONE queued Web UI session if the random 60–120s timer window has elapsed.
+    """Launch AT MOST ONE queued Web UI session PER READY ACCOUNT (3-minute spacing per account; parallel across accounts).
 
     Serialized via a queue directory lock so concurrent watchers never double-launch the same
     queued job. Retryable/unfilled failures (e.g. ``no_unnamed_free_worker_available``, ``1095``,
@@ -382,26 +482,32 @@ def drain_webui_launch_queue(
             pending_files.append((jf, spec))
         if not pending_files:
             return {"launched": 0, "pending": 0, "pacer": peek_webui_launch_pacer(now_fn=now_fn)}
-        pacer = peek_webui_launch_pacer(now_fn=now_fn)
-        if not pacer["ready"]:
-            return {"launched": 0, "pending": len(pending_files), "pacer": pacer}
 
         done_dir = qdir / "done"
         done_dir.mkdir(parents=True, exist_ok=True)
+        launched_results: list[dict[str, Any]] = []
+        launched_accts: set[int] = set()
         deferred: list[dict[str, Any]] = []
+        archived_count = 0
 
-        for idx, (jf, spec) in enumerate(pending_files):
+        for jf, spec in pending_files:
             item_proj = sanitize_project_name(spec.get("project") or proj)
             if not item_proj:
                 out = {"file": jf.name, "project": None, "ts": int(now_fn()), "ok": False, "error": "missing_project"}
                 atomic_write_json(done_dir / f"{jf.stem}.result.json", out)
                 if jf.exists():
                     jf.replace(done_dir / jf.name)
+                archived_count += 1
+                continue
+
+            cand_acct, is_ready = _resolve_queued_job_target_acct(spec, launched_accts, now_fn)
+            if not is_ready:
+                deferred.append({"file": jf.name, "project": item_proj, "acct": cand_acct, "reason": "per_acct_pacer_cooldown"})
                 continue
 
             req = {
                 "text": spec.get("text") or "",
-                "acct": spec.get("acct"),
+                "acct": spec.get("acct") if spec.get("acct") is not None else cand_acct,
                 "name": spec.get("name"),
                 "model": spec.get("model") or default_model,
                 "effort": spec.get("effort") or default_effort,
@@ -416,56 +522,55 @@ def drain_webui_launch_queue(
             )
             first = res[0] if res else None
             if isinstance(first, dict) and (first.get("blocked") or _is_sorry_or_bot_gate(first.get("send"))):
-                # Keep job queued and propagate bot-gate halt immediately to caller/watcher.
                 raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps({'blocked': first.get('blocked') or first.get('send'), 'file': jf.name})}")
             retryable, reason = _is_retryable_queue_result(first)
             if retryable:
-                deferred.append({"file": jf.name, "project": item_proj, "reason": reason, "result": first})
-                # If a specific account/name had no free slot, try later queued entries that may target another account.
-                if reason == "no_unnamed_free_worker_available" and (req.get("acct") is not None or req.get("name")):
-                    continue
+                deferred.append({"file": jf.name, "project": item_proj, "acct": req.get("acct"), "reason": reason, "result": first})
                 print(
                     f"WEBUI_LAUNCH_QUEUE_DEFERRED file={jf.name} project={item_proj} "
-                    f"reason={reason} pending={len(pending_files)}",
+                    f"reason={reason} pending={len(pending_files) - archived_count}",
                     file=sys.stderr,
                     flush=True,
                 )
-                return {
-                    "launched": 0,
-                    "deferred": len(deferred),
-                    "reason": reason,
-                    "pending": len(pending_files),
-                    "result": res,
-                    "pacer": peek_webui_launch_pacer(now_fn=now_fn),
-                }
+                if reason == "no_unnamed_free_worker_available" and spec.get("acct") is None and not spec.get("name"):
+                    break
+                continue
 
             out = {"file": jf.name, "project": item_proj, "ts": int(now_fn()), "result": res}
             atomic_write_json(done_dir / f"{jf.stem}.result.json", out)
             if jf.exists():
                 jf.replace(done_dir / jf.name)
+            archived_count += 1
             ok_flag = bool(first and first.get("ok"))
+            if ok_flag:
+                launched_results.append(first)
+                if first.get("acct") is not None:
+                    launched_accts.add(int(first["acct"]))
+                elif cand_acct is not None:
+                    launched_accts.add(int(cand_acct))
+                else:
+                    # Unknown/mocked account without acct field -> launch at most 1 per wildcard drain
+                    break
             print(
                 f"WEBUI_LAUNCH_QUEUE_LAUNCHED file={jf.name} project={item_proj} "
-                f"ok={ok_flag} remaining={len(pending_files) - 1}",
+                f"acct={first.get('acct') if isinstance(first, dict) else cand_acct} "
+                f"ok={ok_flag} remaining={len(pending_files) - archived_count}",
                 file=sys.stderr,
                 flush=True,
             )
-            return {
-                "launched": 1 if ok_flag else 0,
-                "archivedFailed": 0 if ok_flag else 1,
-                "pending": len(pending_files) - 1,
-                "result": res,
-                "pacer": peek_webui_launch_pacer(now_fn=now_fn),
-            }
 
-        return {
-            "launched": 0,
-            "deferred": len(deferred),
-            "reason": deferred[0]["reason"] if deferred else "none_eligible",
-            "pending": len(pending_files),
-            "deferredDetails": deferred,
+        remaining = len(pending_files) - archived_count
+        ret: dict[str, Any] = {
+            "launched": len(launched_results),
+            "pending": remaining,
+            "result": launched_results,
             "pacer": peek_webui_launch_pacer(now_fn=now_fn),
         }
+        if deferred:
+            ret["deferred"] = len(deferred)
+            ret["reason"] = deferred[0]["reason"]
+            ret["deferredDetails"] = deferred
+        return ret
 
 
 def _interleave_by_acct(items: list[Any], acct_fn: Any) -> list[Any]:
@@ -541,9 +646,10 @@ def backend_new_worker(
     gate = check_hub_and_sorry_gate()
     if not gate.get("ok"):
         raise RuntimeError(f"HUB_GATE_BLOCKED: {json.dumps(gate)}")
-    # Reserve the global 60–120s launch window BEFORE claiming/leasing a FREE slot so
-    # concurrent launchers never race on the same FREE slot during the pacer wait.
-    reserve_webui_launch_slot(label=f"new-worker:u/{int(acct)}:{name or 'auto'}")
+    # Reserve this account's 3-minute launch window BEFORE claiming/leasing a FREE slot so
+    # concurrent launchers never race on the same FREE slot during the pacer wait (other accounts
+    # launch in parallel with zero delay).
+    reserve_webui_launch_slot(acct=int(acct), label=f"new-worker:u/{int(acct)}:{name or 'auto'}")
 
     lease_token = uuid.uuid4().hex
     reserved_slot_name = name
@@ -805,7 +911,7 @@ def backend_prompt_batch(
 
         if starting_fresh:
             try:
-                reserve_webui_launch_slot(label=f"fresh:u/{acct}:{name}")
+                reserve_webui_launch_slot(acct=acct, label=f"fresh:u/{acct}:{name}")
             except Exception:
                 _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
                 raise

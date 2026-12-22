@@ -33,11 +33,12 @@ DEFAULT_MAX_HM_PER_COLAB_ACCT = 2  # Empirically measured live cap per Ultra acc
 DEFAULT_COLAB_IDLE_REAP_SECS = 60
 DEFAULT_COLAB_REAPER_INTERVAL_SECS = 15
 
-# Global Web UI new-session launch pacing (random 60..120s timer between any two new Web UI sessions)
-WEBUI_LAUNCH_MIN_INTERVAL_SECS = max(60.0, float(os.environ.get("GEMINI_WEBUI_LAUNCH_MIN_SECS", "60.0")))
+# Per-account Web UI new-session launch pacing: >= 3 minutes (random 180..210s) within each
+# Ultra account; different Ultra accounts (u/0, u/2, ...) launch in parallel with zero delay.
+WEBUI_LAUNCH_MIN_INTERVAL_SECS = max(180.0, float(os.environ.get("GEMINI_WEBUI_LAUNCH_MIN_SECS", "180.0")))
 WEBUI_LAUNCH_MAX_INTERVAL_SECS = max(
     WEBUI_LAUNCH_MIN_INTERVAL_SECS,
-    float(os.environ.get("GEMINI_WEBUI_LAUNCH_MAX_SECS", "120.0")),
+    float(os.environ.get("GEMINI_WEBUI_LAUNCH_MAX_SECS", "210.0")),
 )
 
 # Runtime state & profile directories (strictly outside repo)

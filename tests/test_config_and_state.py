@@ -151,7 +151,7 @@ class ConfigAndStateTests(unittest.TestCase):
                 self.assertEqual(loaded[0].get("ephemeralWipe"), True)
                 self.assertNotIn("ephemeralWipe", loaded[1])
 
-    def test_webui_launch_pacer_enforces_random_60_to_120s_interval_and_queue(self) -> None:
+    def test_webui_launch_pacer_enforces_per_account_3min_interval_and_parallel_across_accounts(self) -> None:
         from gemini_fleet import config as gf_cfg
         from gemini_fleet.backend import dispatch as gf_disp
 
@@ -162,7 +162,7 @@ class ConfigAndStateTests(unittest.TestCase):
             qdir = tdp / "webui_launch_queue"
             clock = [1000.0]
             sleeps: list[float] = []
-            gaps = iter([73.5, 114.2, 62.0])
+            gaps = iter([185.5, 194.0, 202.0])
 
             def fake_now() -> float:
                 return clock[0]
@@ -172,46 +172,64 @@ class ConfigAndStateTests(unittest.TestCase):
                 clock[0] += sec
 
             def fake_rand(lo: float, hi: float) -> float:
-                self.assertGreaterEqual(lo, 60.0)
-                self.assertLessEqual(hi, 120.0)
+                self.assertGreaterEqual(lo, 180.0)
+                self.assertLessEqual(hi, 210.0)
                 return next(gaps)
 
             with mock.patch.object(gf_disp, "WEBUI_LAUNCH_PACER_FILE", pacer_file), \
                  mock.patch.object(gf_cfg, "WEBUI_LAUNCH_LOCK_FILE", lock_file), \
                  mock.patch.object(gf_disp, "webui_launch_lock", side_effect=lambda: gf_cfg.FileLock(lock_file)):
-                s1 = reserve_webui_launch_slot(sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="job1")
-                self.assertEqual(s1["waitedSecs"], 0.0)
-                self.assertEqual(s1["nextGapSecs"], 73.5)
+                # First launch on u/0 -> immediate (0s wait)
+                s0 = reserve_webui_launch_slot(acct=0, sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="u0_job1")
+                self.assertEqual(s0["waitedSecs"], 0.0)
+                self.assertEqual(s0["nextGapSecs"], 185.5)
                 self.assertEqual(sleeps, [])
 
-                # Second immediate launch must wait the full random 73.5s interval (>= 60s, <= 120s)
+                # Immediate launch on a DIFFERENT account (u/2) -> ZERO wait (parallel across accounts!)
+                clock[0] = 1005.0
+                s2 = reserve_webui_launch_slot(acct=2, sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="u2_job1")
+                self.assertEqual(s2["waitedSecs"], 0.0)
+                self.assertEqual(s2["nextGapSecs"], 194.0)
+                self.assertEqual(sleeps, [])
+
+                # Second launch on the SAME account (u/0) -> must wait remaining >= 3 min interval
                 clock[0] = 1010.0
-                s2 = reserve_webui_launch_slot(sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="job2")
-                self.assertAlmostEqual(s2["waitedSecs"], 63.5, places=2)
-                self.assertAlmostEqual(sleeps[0], 63.5, places=2)
-                self.assertEqual(s2["nextGapSecs"], 114.2)
+                s0_b = reserve_webui_launch_slot(acct=0, sleep_fn=fake_sleep, now_fn=fake_now, rand_fn=fake_rand, label="u0_job2")
+                self.assertAlmostEqual(s0_b["waitedSecs"], 175.5, places=2)
+                self.assertAlmostEqual(sleeps[0], 175.5, places=2)
+                self.assertEqual(s0_b["nextGapSecs"], 202.0)
 
-                # Non-blocking queue: enqueue 2 jobs, verify drain waits while timer is active
-                queued = enqueue_webui_launch("zed", [{"text": "Task A"}, {"text": "Task B"}], queue_dir=qdir)
-                self.assertEqual(len(queued), 2)
-                self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 2)
+                # Per-account queue drain: u/0 is cooling, u/3 is ready, u/4 is ready -> launches u/3 and u/4 in parallel, defers u/0!
+                queued = enqueue_webui_launch(
+                    "zed",
+                    [
+                        {"text": "Task u0", "acct": 0},
+                        {"text": "Task u3", "acct": 3},
+                        {"text": "Task u4", "acct": 4},
+                        {"text": "Task u3 second", "acct": 3},
+                    ],
+                    queue_dir=qdir,
+                )
+                self.assertEqual(len(queued), 4)
+                self.assertEqual(len(list_queued_webui_launches(project="zed", queue_dir=qdir)), 4)
+                self.assertFalse(peek_webui_launch_pacer(acct=0, now_fn=fake_now)["ready"])
+                self.assertTrue(peek_webui_launch_pacer(acct=3, now_fn=fake_now)["ready"])
 
-                p_busy = peek_webui_launch_pacer(now_fn=fake_now)
-                self.assertFalse(p_busy["ready"])
-                self.assertGreater(p_busy["waitSecs"], 100.0)
+                def fake_claim(proj, reqs, **_kw):
+                    a = reqs[0].get("acct")
+                    return [{"ok": True, "acct": a, "name": f"u{a}_w1"}]
 
-                with mock.patch.object(gf_disp, "backend_claim_and_start", return_value=[{"ok": True, "name": "u0"}]) as m_claim:
-                    d_wait = drain_webui_launch_queue(project="zed", queue_dir=qdir, now_fn=fake_now)
-                    self.assertEqual(d_wait["launched"], 0)
-                    self.assertEqual(d_wait["pending"], 2)
-                    m_claim.assert_not_called()
+                with mock.patch.object(gf_disp, "backend_claim_and_start", side_effect=fake_claim) as m_claim:
+                    d_par = drain_webui_launch_queue(project="zed", queue_dir=qdir, now_fn=fake_now)
+                    self.assertEqual(d_par["launched"], 2)  # u/3 and u/4 launched in parallel!
+                    self.assertEqual(d_par["pending"], 2)   # u/0 and 2nd u/3 stay queued!
+                    self.assertEqual(m_claim.call_count, 2)
 
-                    # Advance past random 114.2s timer -> drains AT MOST ONE session
-                    clock[0] = s2["nextAllowedTs"] + 1.0
-                    d_go = drain_webui_launch_queue(project="zed", queue_dir=qdir, now_fn=fake_now)
-                    self.assertEqual(d_go["launched"], 1)
-                    self.assertEqual(d_go["pending"], 1)
-                    m_claim.assert_called_once()
+                    # Advance past u/0 cooldown -> u/0 launches cleanly
+                    clock[0] = s0_b["nextAllowedTs"] + 1.0
+                    d_u0 = drain_webui_launch_queue(project="zed", queue_dir=qdir, now_fn=fake_now)
+                    self.assertEqual(d_u0["launched"], 2)  # u/0 and 2nd u/3 both ready now!
+                    self.assertEqual(d_u0["pending"], 0)
 
     def test_scotty_attachment_upload_chunking_and_cache(self) -> None:
         from gemini_fleet.backend import rpc as gf_rpc
@@ -311,7 +329,8 @@ class ConfigAndStateTests(unittest.TestCase):
             qdir = pathlib.Path(td) / "queue"
             pacer_file = pathlib.Path(td) / "pacer.json"
             enqueue_webui_launch("zed", [{"text": "Job 1"}, {"text": "Job 2"}], queue_dir=qdir)
-            with mock.patch.object(gf_disp, "WEBUI_LAUNCH_PACER_FILE", pacer_file):
+            with mock.patch.object(gf_disp, "WEBUI_LAUNCH_PACER_FILE", pacer_file), \
+                 mock.patch.object(gf_disp, "load_sessions_raw", return_value=[]):
                 # 1. no_unnamed_free_worker_available -> stays queued (NOT moved to done/)
                 with mock.patch.object(
                     gf_disp,
