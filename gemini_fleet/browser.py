@@ -32,13 +32,14 @@ def ab_eval(
 ) -> Any:
     """Evaluate ``js`` inside the attached ``agent-browser`` session under an exclusive lock."""
     last_err: Exception | None = None
-    cmd = ["agent-browser", "--session", session, "eval"] + (["--stdin"] if use_stdin else [js])
+    effective_stdin = use_stdin or len(js) > 32768
+    cmd = ["agent-browser", "--session", session, "eval"] + (["--stdin"] if effective_stdin else [js])
     for attempt in range(retries + 1):
         try:
             with pool_lock():
                 raw = subprocess.check_output(
                     cmd,
-                    input=js if use_stdin else None,
+                    input=js if effective_stdin else None,
                     text=True,
                     stderr=subprocess.STDOUT,
                     timeout=timeout,
