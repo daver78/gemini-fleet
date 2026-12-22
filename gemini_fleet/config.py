@@ -29,7 +29,7 @@ DEFAULT_AGY_MODEL = os.environ.get("FLEET_AGY_MODEL", "gemini-4-neon-xhigh")
 
 # Platform concurrency & billing limits
 MAX_WORKERS_PER_ACCOUNT = 15  # Google hard server limit: 15 concurrent running tasks per account
-DEFAULT_MAX_HM_PER_COLAB_ACCT = 5
+DEFAULT_MAX_HM_PER_COLAB_ACCT = 2  # Empirically measured live cap per Ultra account (8 vCPUs / 50 GiB RAM / 0.26 CU/hr each; L4 12c / TPU V5E1 24c stack on top)
 DEFAULT_COLAB_IDLE_REAP_SECS = 60
 DEFAULT_COLAB_REAPER_INTERVAL_SECS = 15
 

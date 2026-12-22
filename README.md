@@ -144,7 +144,7 @@ Colab bills continuously per **live VM** whether busy or idle, and Google does n
 | Shape (`colab new` flags) | vCPUs | RAM | Disk | Cost (CU/hr) | CU / core-hr | Typical Limit / Ultra Acct | Guidance |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | Standard CPU *(none)* | 2 | 12 GB | 226 GB | `0.08` | `0.040` | ~5 | **Avoid for cold builds:** ~4.6× slower cold Rust build (`62–65 min` vs `14.2 min` on `hm`) → costs **~40% MORE CUs** than `hm`! |
-| **High-Mem CPU (`--high-mem`)** | **8** | **50 GB** | **226 GB** | **`0.26`** | **`0.033`** | **~5** | **Default workhorse** (AMD EPYC 7B12; boots in 3–5s; best value per core & GB). |
+| **High-Mem CPU (`--high-mem`)** | **8** | **50 GB** | **226 GB** | **`0.26`** | **`0.033`** | **2 (live cap; L4/TPU stack on top)** | **Default workhorse** (AMD EPYC 7B12; boots in 3–5s; best value per core & GB). |
 | T4 (`--gpu T4`) / T4-hm | 2 / 8 | 12 / 50 GB | 226 GB | `1.15` / `1.57` | `0.58` / `0.20` | ~3 / ~3 | CUDA GPU workloads only. |
 | L4 (`--gpu L4`) | 12 | 52 GB | 226 GB | `1.94` | `0.16` | ~3 | Best GPU-host CPU cores/CU when `hm` is full and monthly CUs would expire unspent. |
 | TPU v5e-1 (`--tpu V5E1`) | 24 | 47 GB | 226 GB | `3.09` | `0.13` | ~2 | High-core host CPU overflow (exact flag `V5E1`, **not** `v5e1`). |
