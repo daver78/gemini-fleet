@@ -77,9 +77,10 @@ def backend_scan(items: list[dict[str, Any]] | None = None, spacing_ms: int = 12
           const stepCount = steps.length;
           const lastStep = stepCount > 0 ? steps[stepCount - 1].title : '';
           const rawTurn = JSON.stringify(t);
-          const dlUrls = [...new Set(rawTurn.match(/https:\\/\\/contribution\\.usercontent\\.google\\.com\\/download[^"\\\\]+/g) || [])]
+          const rawResp = JSON.stringify(t?.[3] ?? '');
+          const dlUrls = [...new Set(rawResp.match(/https:\\/\\/contribution\\.usercontent\\.google\\.com\\/download[^"\\\\]+/g) || [])]
             .map(u => u.replace(/\\\\u003d/g, '=').replace(/\\\\u0026/g, '&'));
-          const zipNames = [...new Set(rawTurn.match(/[A-Za-z0-9._-]+\\.zip/g) || [])].filter(z => !z.startsWith('u003d'));
+          const zipNames = [...new Set(rawResp.match(/[A-Za-z0-9._-]+\\.zip/g) || [])].filter(z => !z.startsWith('u003d'));
           const hasApprovalCard = /remyConfirmationCard|action_card_content|hand\\s+off\\s+tasks\\s+to\\s+gemini|are\\s+you\\s+sure\\s+you\\s+want\\s+to\\s+proceed/i.test(rawTurn);
           const isFailedTurn = /responseFailed|something\\s+went\\s+wrong|try\\s+again\\s+later|can['’]?t\\s+respond\\s+right\\s+now|resource\\s+has\\s+been\\s+exhausted/i.test(rawTurn);
           const tsSec = Array.isArray(t?.[4]) ? t[4][0] : null;

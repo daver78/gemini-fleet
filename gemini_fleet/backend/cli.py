@@ -205,6 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _read_cli_prompt(text: str | None, prompt_file: str | None, use_continue: bool) -> str:
+    if use_continue and (prompt_file or text is not None):
+        raise SystemExit("Cannot combine --continue with text or --file; omit --continue to send a custom prompt to an existing worker.")
     if use_continue:
         return DEFAULT_CONTINUE_PROMPT
     if prompt_file:
