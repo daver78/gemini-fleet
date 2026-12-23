@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import (
+    ACTIVE_WORKERS_FILE,
     COLAB_ACTIVITY_FILE,
     COLAB_DEFAULT_SESSIONS_FILE,
     COLAB_PROFILES_DIR,
@@ -33,6 +34,7 @@ from ..config import (
     DEFAULT_COLAB_IDLE_REAP_SECS,
     DEFAULT_COLAB_REAPER_INTERVAL_SECS,
     REPO_ROOT,
+    RESOURCES_STATE_FILE,
     STATE_DIR,
     atomic_write_json,
     list_profile_dirs,
@@ -43,6 +45,7 @@ from .profiles import (
     colab_base_cmd,
     colab_env,
     load_active_workers,
+    prune_stale_active_workers,
     record_worker_state,
     scan_live_cli_processes,
 )
@@ -306,6 +309,33 @@ def _refresh_panel_resources(*, async_bg: bool = False, min_interval_s: float = 
         pass
 
 
+def _resources_state_needs_refresh(now_ts: float, *, max_working_age_s: float = 20.0) -> bool:
+    """Return True if ``RESOURCES_STATE_FILE`` lags ``ACTIVE_WORKERS_FILE`` or shows stale ``WORKING`` cards."""
+    if not RESOURCES_STATE_FILE.is_file():
+        return False
+    try:
+        state_mtime = RESOURCES_STATE_FILE.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        if ACTIVE_WORKERS_FILE.is_file() and ACTIVE_WORKERS_FILE.stat().st_mtime > (state_mtime + 0.5):
+            return True
+    except OSError:
+        pass
+    if (now_ts - state_mtime) < max_working_age_s:
+        return False
+    snap = read_json(RESOURCES_STATE_FILE, {})
+    if not isinstance(snap, dict):
+        return False
+    for key in ("llmWorkers", "computeWorkers"):
+        rows = snap.get(key)
+        if isinstance(rows, list) and any(
+            isinstance(x, dict) and str(x.get("kind") or "").upper() == "WORKING" for x in rows
+        ):
+            return True
+    return False
+
+
 def reap_idle_colab_vms(
     profiles: list[Path],
     *,
@@ -470,12 +500,21 @@ def reap_idle_colab_vms(
                 "idleSecsThreshold": idle_secs,
             })
 
+    live_colab_pairs = {(str(row[0]), str(row[1])) for row in live_fp}
+    pruned_dead = prune_stale_active_workers(live_colab_pairs, now_ts=int(now_ts))
+
     if push_panel:
         live_fp.sort()
         prev_meta = read_json(COLAB_PANEL_FP_FILE, {})
         prev_fp = prev_meta.get("fp") if isinstance(prev_meta, dict) else None
         prev_ts = float(prev_meta.get("ts") or 0) if isinstance(prev_meta, dict) else 0.0
-        need_push = bool(stopped_now) or (live_fp != prev_fp) or (bool(live_fp) and (now_ts - prev_ts) >= 20.0)
+        need_push = (
+            bool(stopped_now)
+            or bool(pruned_dead)
+            or (live_fp != prev_fp)
+            or (bool(live_fp) and (now_ts - prev_ts) >= 20.0)
+            or _resources_state_needs_refresh(now_ts)
+        )
         if need_push:
             atomic_write_json(COLAB_PANEL_FP_FILE, {"fp": live_fp, "ts": now_ts}, sort_keys=True)
             _refresh_panel_resources()

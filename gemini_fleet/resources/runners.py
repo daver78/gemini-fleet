@@ -29,6 +29,7 @@ from ..config import (
     list_profile_dirs,
     pi_bin,
 )
+from .colab import _refresh_panel_resources
 from .probes import probe_pi_profile, run_survey
 from .profiles import (
     QUOTA_ERR_RE,
@@ -128,6 +129,8 @@ def run_pi_session(
         "kind": "WORKING", "statusLine": line_tag, "model": use_model,
         "pid": os.getpid(), "startedTs": int(t0),
     })
+    _refresh_panel_resources(async_bg=True)
+    finalized = False
     try:
         rc, out_txt, err_txt = _run_pgroup(cmd, cwd=cwd, env=env, timeout_s=timeout_s)
         dt = round(time.time() - t0, 2)
@@ -139,6 +142,7 @@ def run_pi_session(
             "statusLine": f"Completed in {dt}s · {line_tag}" if rc == 0 else f"Failed (rc={rc}) · {line_tag}",
             "durationSec": dt, "pid": None,
         })
+        finalized = True
         return {
             "ok": rc == 0, "service": svc_key, "profile": profile,
             "model": use_model, "rc": rc, "durationSec": dt,
@@ -146,7 +150,12 @@ def run_pi_session(
         }
     except subprocess.TimeoutExpired:
         record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Timeout after {timeout_s}s", "pid": None})
+        finalized = True
         return {"ok": False, "service": f"pi-{mode}", "profile": profile, "error": f"timeout after {timeout_s}s"}
+    finally:
+        if not finalized:
+            record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Interrupted · {line_tag}", "pid": None})
+        _refresh_panel_resources(async_bg=True, min_interval_s=0.0)
 
 
 def run_agy_session(
@@ -190,6 +199,8 @@ def run_agy_session(
         "kind": "WORKING", "statusLine": line_tag, "model": use_model,
         "pid": os.getpid(), "startedTs": int(t0),
     })
+    _refresh_panel_resources(async_bg=True)
+    finalized = False
     try:
         rc, out_txt, err_txt = _run_pgroup(cmd, cwd=cwd, env=agy_env(pdir), timeout_s=timeout_s)
         dt = round(time.time() - t0, 2)
@@ -201,6 +212,7 @@ def run_agy_session(
             "statusLine": f"Completed in {dt}s · {line_tag}" if rc == 0 else f"Failed (rc={rc}) · {line_tag}",
             "durationSec": dt, "pid": None,
         })
+        finalized = True
         return {
             "ok": rc == 0, "service": "agy", "profile": profile,
             "model": use_model, "rc": rc, "durationSec": dt,
@@ -208,7 +220,12 @@ def run_agy_session(
         }
     except subprocess.TimeoutExpired:
         record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Timeout after {timeout_s}s", "pid": None})
+        finalized = True
         return {"ok": False, "service": "agy", "profile": profile, "error": f"timeout after {timeout_s}s"}
+    finally:
+        if not finalized:
+            record_worker_state(wid, {"kind": "ERROR", "statusLine": f"Interrupted · {line_tag}", "pid": None})
+        _refresh_panel_resources(async_bg=True, min_interval_s=0.0)
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:

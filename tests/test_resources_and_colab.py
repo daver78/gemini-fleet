@@ -279,6 +279,85 @@ class ResourcesAndColabTests(unittest.TestCase):
             # Only list-free used subprocess.run (no 60s parallel prompt subprocess storm)
             self.assertEqual(m_sub.call_count, 1)
 
+    def test_prune_stale_active_workers_clears_dead_pids_and_keeps_live(self) -> None:
+        import json
+        import os
+        import time
+        from gemini_fleet.resources import profiles as prof_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            aw = pathlib.Path(td) / "active_resource_workers.json"
+            now = int(time.time())
+            aw.write_text(json.dumps({
+                "colab:gemini0:dead": {"kind": "WORKING", "pid": 99999999, "updatedTs": now - 500},
+                "agy:gemini1": {"kind": "WORKING", "pid": os.getpid(), "updatedTs": now},
+                "colab:gemini2:det_gone": {
+                    "kind": "WORKING", "detached": True, "profile": "gemini2",
+                    "session": "s_gone", "updatedTs": now - 300,
+                },
+                "colab:gemini3:det_live": {
+                    "kind": "WORKING", "detached": True, "profile": "gemini3",
+                    "session": "s_live", "updatedTs": now - 300,
+                },
+            }), encoding="utf-8")
+            with mock.patch.object(prof_mod, "ACTIVE_WORKERS_FILE", aw):
+                pruned = prof_mod.prune_stale_active_workers({("gemini3", "s_live")}, now_ts=now)
+                self.assertEqual(pruned, 2)
+                after = json.loads(aw.read_text(encoding="utf-8"))
+                self.assertEqual(after["colab:gemini0:dead"]["kind"], "ERROR")
+                self.assertIsNone(after["colab:gemini0:dead"]["pid"])
+                self.assertEqual(after["agy:gemini1"]["kind"], "WORKING")
+                self.assertEqual(after["colab:gemini2:det_gone"]["kind"], "DONE")
+                self.assertEqual(after["colab:gemini3:det_live"]["kind"], "WORKING")
+
+    def test_reap_idle_colab_refreshes_panel_when_llm_workers_stale_working(self) -> None:
+        import json
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            res_f = tdp / "fleet_resources_state.json"
+            aw_f = tdp / "active_resource_workers.json"
+            fp_f = tdp / "colab_panel_fp.json"
+            res_f.write_text(json.dumps({
+                "llmWorkers": [{"name": "gemini0", "kind": "WORKING"}],
+                "computeWorkers": [],
+            }), encoding="utf-8")
+            old = time.time() - 120
+            os.utime(res_f, (old, old))
+            aw_f.write_text(json.dumps({"agy:gemini0": {"kind": "DONE", "pid": None}}), encoding="utf-8")
+            fp_f.write_text(json.dumps({"fp": [], "ts": old}), encoding="utf-8")
+
+            with (
+                mock.patch.object(colab_mod, "RESOURCES_STATE_FILE", res_f),
+                mock.patch.object(colab_mod, "ACTIVE_WORKERS_FILE", aw_f),
+                mock.patch.object(colab_mod, "COLAB_PANEL_FP_FILE", fp_f),
+                mock.patch.object(colab_mod, "prune_stale_active_workers", return_value=0),
+                mock.patch.object(colab_mod, "_refresh_panel_resources") as m_ref,
+            ):
+                colab_mod.reap_idle_colab_vms([], idle_secs=60, force_stop=False, push_panel=True)
+            m_ref.assert_called_once()
+
+    def test_run_agy_and_pi_refresh_panel_on_start_and_unthrottled_finish(self) -> None:
+        from gemini_fleet.resources import runners as runners_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            prof_dir = tdp / "gemini0"
+            prof_dir.mkdir()
+            with (
+                mock.patch.object(runners_mod, "AGY_PROFILES_DIR", tdp),
+                mock.patch.object(runners_mod, "record_worker_state"),
+                mock.patch.object(runners_mod, "_run_pgroup", return_value=(0, "ok", "")),
+                mock.patch.object(runners_mod, "_refresh_panel_resources") as m_ref,
+            ):
+                res = runners_mod.run_agy_session("gemini0", "hi", force=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(m_ref.call_count, 2)
+            self.assertEqual(m_ref.call_args_list[0].kwargs, {"async_bg": True})
+            self.assertEqual(m_ref.call_args_list[1].kwargs, {"async_bg": True, "min_interval_s": 0.0})
+
 
 if __name__ == "__main__":
     unittest.main()
