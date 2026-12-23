@@ -32,10 +32,13 @@ from ..config import (
 from ..js_snippets import GQL_HELPER_JS
 from .rpc import backend_delete_conversation, backend_release_workers, backend_scan, backend_upload_attachment
 from .state import (
+    archive_turn_into_history,
     assert_project_ownership,
     load_sessions_raw,
     load_state,
+    make_action_history_entry,
     mark_acked,
+    merge_worker_history,
     push_hydrated_state_to_panel,
     resolve_target,
     save_sessions_raw,
@@ -739,6 +742,13 @@ def backend_new_worker(
     ok = bool(send.get("ok") and cid)
     worker_name = reserved_slot_name or (f"u{acct}_{cid[:6]}" if cid else f"u{acct}_new")
     if ok and register and cid:
+        start_ev = make_action_history_entry(
+            "new_worker",
+            f"Started new worker session ({model or DEFAULT_MODEL} · {effort or DEFAULT_EFFORT})",
+            actor="cli",
+            detail=prompt[:300],
+            meta={"reqId": verify.get("reqId") or send.get("reqId")},
+        )
         with state_lock():
             entries = load_sessions_raw()
             replaced = False
@@ -762,14 +772,17 @@ def backend_new_worker(
                 "convId": str(cid),
                 "project": proj,
                 "respId": verify.get("reqId") or send.get("reqId"),
+                "promptHead": prompt[:200],
                 "candState": [1],
                 "stepCount": 0,
                 "lastStep": "Starting turn…",
+                "steps": [],
                 "lastChangeTs": now_ts,
                 "firstSeenTs": now_ts,
                 "lastPollTs": now_ts,
                 "errStreak": 0,
                 "kind": "LIVE",
+                "history": [start_ev],
             }
             save_state(st)
         broadcast_panel_sync({
@@ -779,6 +792,8 @@ def backend_new_worker(
             "respId": verify.get("reqId") or send.get("reqId"),
             "name": worker_name,
             "project": proj,
+            "promptHead": prompt[:200],
+            "historyEvent": start_ev,
         })
     elif leased_slot and reserved_slot_name:
         _unclaim_slot_if_empty(int(acct), reserved_slot_name, lease_token=lease_token)
@@ -806,6 +821,33 @@ def _is_sorry_or_bot_gate(send: Any) -> bool:
     return False
 
 
+def _infer_prompt_action(
+    text: str,
+    *,
+    starting_fresh: bool,
+    actor: str,
+    action_label: str | None,
+    action_summary: str | None,
+) -> tuple[str, str]:
+    if action_label:
+        return (action_label, action_summary or action_label.replace("_", " ").capitalize())
+    if starting_fresh:
+        return ("session_started", action_summary or "Claimed slot & started new session")
+    head = (text or "").strip()
+    head_l = head.lower()
+    if (
+        head == DEFAULT_CONTINUE_PROMPT.strip()
+        or head_l.startswith(("resume", "continue", "try again"))
+        or "continue right from your persisted workspace" in head_l
+    ):
+        act = "auto_resume" if actor == "watcher" else "manual_resume"
+        summ = action_summary or ("Auto-resumed worker turn" if actor == "watcher" else "Manually resumed / continued worker")
+        return (act, summ)
+    act = "watcher_prompt" if actor == "watcher" else "manual_prompt"
+    summ = action_summary or "Sent follow-up prompt"
+    return (act, summ)
+
+
 def backend_prompt_batch(
     jobs: list[tuple[Any, ...]],
     stagger_s: float = 2.0,
@@ -816,6 +858,9 @@ def backend_prompt_batch(
     force: bool = False,
     skip_pre_scan: bool = False,
     verify_delay_ms: int = 2500,
+    actor: str = "cli",
+    action_label: str | None = None,
+    action_summary: str | None = None,
 ) -> list[dict[str, Any]]:
     """Submit prompts/resumes round-robin across accounts via zero-tab GraphQL ``executeSubscription``."""
     _ = return_home
@@ -1007,7 +1052,22 @@ def backend_prompt_batch(
             and (starting_fresh or new_req_id != old_resp_id or (verify or {}).get("finalResponse") is False)
         )
         effort_ok = bool(verify and verify.get("thinkingLevel") == (send or {}).get("requestedThinkingLevel"))
+        hist_ev: dict[str, Any] | None = None
         if ok:
+            inferred_act, inferred_summ = _infer_prompt_action(
+                send_text,
+                starting_fresh=starting_fresh,
+                actor=actor,
+                action_label=action_label,
+                action_summary=action_summary,
+            )
+            hist_ev = make_action_history_entry(
+                inferred_act,
+                inferred_summ,
+                actor=actor,
+                detail=send_text[:300],
+                meta={"oldRespId": old_resp_id, "newRespId": new_req_id, "model": use_model, "effort": use_effort},
+            )
             with state_lock():
                 entries = load_sessions_raw()
                 updated = False
@@ -1029,20 +1089,26 @@ def backend_prompt_batch(
                 if old_unnamed_cid:
                     st.get("convs", {}).pop(f"{acct}:{old_unnamed_cid}", None)
                     st.get("acked", {}).pop(f"{acct}:{old_unnamed_cid}", None)
-                st.setdefault("convs", {})[f"{acct}:{final_cid}"] = {
+                ckey = f"{acct}:{final_cid}"
+                prev_conv = None if starting_fresh else st.get("convs", {}).get(ckey)
+                prev_history = archive_turn_into_history(prev_conv)
+                st.setdefault("convs", {})[ckey] = {
                     "name": name,
                     "acct": acct,
                     "convId": str(final_cid),
                     "project": eff_proj,
                     "respId": new_req_id,
+                    "promptHead": send_text[:200],
                     "candState": [1],
                     "stepCount": 0,
                     "lastStep": "Starting turn…",
+                    "steps": [],
                     "lastChangeTs": now_ts,
                     "firstSeenTs": now_ts,
                     "lastPollTs": now_ts,
                     "errStreak": 0,
                     "kind": "LIVE",
+                    "history": merge_worker_history(prev_history, [hist_ev]),
                 }
                 save_state(st)
             broadcast_panel_sync({
@@ -1051,10 +1117,12 @@ def backend_prompt_batch(
                 "convId": str(final_cid),
                 "oldConvId": old_unnamed_cid,
                 "respId": new_req_id,
+                "promptHead": send_text[:200],
                 "name": name,
                 "project": eff_proj,
                 "modelAttr": (verify or {}).get("modelAttr"),
                 "thinkingLevel": (verify or {}).get("thinkingLevel"),
+                "historyEvent": hist_ev,
             })
         elif starting_fresh:
             _unclaim_slot_if_empty(acct, name, lease_token=lease_token)
@@ -1071,6 +1139,7 @@ def backend_prompt_batch(
             "oldRespId": old_resp_id,
             "send": send,
             "verify": verify,
+            "historyEvent": hist_ev,
         })
         if i + 1 < len(ordered) and stagger_s > 0:
             next_acct = int(ordered[i + 1][0]["acct"])
@@ -1182,6 +1251,7 @@ def backend_approve_batch(
     return_home: bool = True,
     model: str | None = DEFAULT_MODEL,
     effort: str | None = DEFAULT_EFFORT,
+    actor: str = "cli",
 ) -> list[dict[str, Any]]:
     """Approve safe Computer Use confirmation cards via GraphQL while refusing Drive/Workspace connectors."""
     _ = return_home
@@ -1310,16 +1380,64 @@ def backend_approve_batch(
             break
         new_req_id = verify.get("reqId") or send.get("reqId")
         ok = bool(send.get("ok") and (new_req_id != old_resp_id or verify.get("finalResponse") is False))
+        ap_ev: dict[str, Any] | None = None
         if ok:
+            dec = str(res.get("decision") or "approved")
+            act_name = (
+                "auto_decline_handoff" if dec == "declined_handoff"
+                else "auto_deny_drive" if dec == "auto_denied_google_connector"
+                else ("auto_approve" if actor == "watcher" else "manual_approve")
+            )
+            hdr = str(res.get("cardHeader") or "").strip()
+            aq = str(res.get("actionQuery") or "Allow").strip()
+            summ = (
+                f"Declined personal-assistant handoff (\"{aq}\")" if dec == "declined_handoff"
+                else f"Auto-denied Google Drive/Apps connector (\"{aq}\")" if dec == "auto_denied_google_connector"
+                else f"Approved confirmation (\"{aq}\")"
+            )
+            ap_ev = make_action_history_entry(
+                act_name,
+                summ,
+                actor=actor,
+                detail=f"Card: {hdr} | Reply: {aq}" if hdr else f"Reply: {aq}",
+                meta={"oldRespId": old_resp_id, "newRespId": new_req_id, "decision": dec},
+            )
+            with state_lock():
+                st = load_state()
+                now_ts = int(time.time())
+                ckey = f"{acct}:{cid}"
+                prev_conv = st.get("convs", {}).get(ckey)
+                prev_history = archive_turn_into_history(prev_conv)
+                st.setdefault("convs", {})[ckey] = {
+                    "name": tgt["name"],
+                    "acct": acct,
+                    "convId": cid,
+                    "project": tgt.get("project") or (prev_conv.get("project") if isinstance(prev_conv, dict) else None),
+                    "respId": new_req_id,
+                    "promptHead": aq[:200],
+                    "candState": [1],
+                    "stepCount": 0,
+                    "lastStep": "Approved — running…",
+                    "steps": [],
+                    "lastChangeTs": now_ts,
+                    "firstSeenTs": now_ts,
+                    "lastPollTs": now_ts,
+                    "errStreak": 0,
+                    "kind": "LIVE",
+                    "history": merge_worker_history(prev_history, [ap_ev]),
+                }
+                save_state(st)
             broadcast_panel_sync({
                 "type": "PROMPT_STARTED",
                 "acct": acct,
                 "convId": cid,
                 "respId": new_req_id,
+                "promptHead": aq[:200],
                 "name": tgt["name"],
                 "project": tgt.get("project"),
                 "modelAttr": verify.get("modelAttr"),
                 "thinkingLevel": verify.get("thinkingLevel"),
+                "historyEvent": ap_ev,
             })
         results.append({
             "name": tgt["name"],
@@ -1332,6 +1450,7 @@ def backend_approve_batch(
             "cardHeader": res.get("cardHeader"),
             "send": send,
             "verify": verify,
+            "historyEvent": ap_ev,
         })
         if i + 1 < len(ordered):
             time.sleep(max(1.0, stagger_s))

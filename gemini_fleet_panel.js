@@ -302,10 +302,180 @@
     }
   })();
 
+  const MAX_HISTORY_ITEMS = 120;
+  const MAX_HISTORY_RESP_CHARS = 3500;
+
+  function normHistorySteps(rawSteps) {
+    if (!Array.isArray(rawSteps)) return [];
+    const out = [];
+    for (let i = 0; i < rawSteps.length; i++) {
+      const st = rawSteps[i];
+      if (st && typeof st === 'object') {
+        const title = String(st.title || '').trim();
+        if (title) out.push({ idx: Number(st.idx || (i + 1)), title });
+      } else if (typeof st === 'string' && st.trim()) {
+        out.push({ idx: i + 1, title: st.trim() });
+      }
+    }
+    return out;
+  }
+
+  function makeTurnHistoryEntry(s) {
+    if (!s || typeof s !== 'object') return null;
+    const respId = s.respId ? String(s.respId) : null;
+    const steps = normHistorySteps(s.steps);
+    const stepCount = Math.max(Number(s.stepCount || 0), steps.length);
+    const lastStep = String(s.lastStep || (steps.length ? steps[steps.length - 1].title : '')).slice(0, 160);
+    const respFull = String(s.respFull || '');
+    const respTail = String(s.respTail || (respFull ? respFull.slice(-300).replace(/\s+/g, ' ').trim() : '')).slice(0, 500);
+    if (!respId && !steps.length && !respTail && !lastStep) return null;
+    const ts = Number(s.firstSeenTs || s.tsSec || s.ts || s.lastChangeTs || Math.floor(Date.now() / 1000));
+    return {
+      id: respId ? `turn:${respId}` : `turn:ts:${ts}`,
+      type: 'turn',
+      ts,
+      updatedTs: Number(s.lastChangeTs || s.lastPollTs || ts),
+      respId,
+      kind: String(s.kind || 'UNKNOWN'),
+      promptHead: String(s.promptHead || '').slice(0, 200),
+      stepCount,
+      lastStep,
+      steps,
+      respTail,
+      respFull: respFull.slice(-MAX_HISTORY_RESP_CHARS),
+      zipNames: Array.isArray(s.zipNames) ? s.zipNames.slice(0, 6).map(String) : [],
+    };
+  }
+
+  function mergeWorkerHistory(existing, incoming) {
+    const byTurn = new Map();
+    const byActId = new Map();
+    const actFp = new Map();
+
+    const ingest = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.type === 'turn') {
+          const rid = item.respId ? String(item.respId) : null;
+          const key = rid ? `turn:${rid}` : String(item.id || `turn:ts:${Number(item.ts || 0)}`);
+          const steps = normHistorySteps(item.steps);
+          const cur = byTurn.get(key);
+          if (!cur) {
+            byTurn.set(key, {
+              id: key,
+              type: 'turn',
+              ts: Number(item.ts || 0),
+              updatedTs: Number(item.updatedTs || item.ts || 0),
+              respId: rid,
+              kind: String(item.kind || 'UNKNOWN'),
+              promptHead: String(item.promptHead || '').slice(0, 200),
+              stepCount: Math.max(Number(item.stepCount || 0), steps.length),
+              lastStep: String(item.lastStep || (steps.length ? steps[steps.length - 1].title : '')).slice(0, 160),
+              steps,
+              respTail: String(item.respTail || '').slice(0, 500),
+              respFull: String(item.respFull || '').slice(-MAX_HISTORY_RESP_CHARS),
+              zipNames: Array.isArray(item.zipNames) ? item.zipNames.slice(0, 6).map(String) : [],
+            });
+          } else {
+            const incTs = Number(item.ts || 0);
+            if (incTs > 0 && (cur.ts <= 0 || incTs < cur.ts)) cur.ts = incTs;
+            const incUpd = Number(item.updatedTs || incTs);
+            if (incUpd >= cur.updatedTs) {
+              cur.updatedTs = incUpd;
+              if (item.kind && item.kind !== 'UNKNOWN') cur.kind = String(item.kind);
+            }
+            if (item.promptHead && !cur.promptHead) cur.promptHead = String(item.promptHead).slice(0, 200);
+            if (steps.length >= cur.steps.length && steps.length > 0) cur.steps = steps;
+            cur.stepCount = Math.max(Number(cur.stepCount || 0), Number(item.stepCount || 0), cur.steps.length);
+            if (item.lastStep && (incUpd >= cur.updatedTs || !cur.lastStep)) cur.lastStep = String(item.lastStep).slice(0, 160);
+            const incFull = String(item.respFull || '');
+            if (incFull.length >= (cur.respFull || '').length && incFull) cur.respFull = incFull.slice(-MAX_HISTORY_RESP_CHARS);
+            const incTail = String(item.respTail || '');
+            if (incTail && (incTail.length >= (cur.respTail || '').length || incUpd >= cur.updatedTs)) cur.respTail = incTail.slice(0, 500);
+            if (Array.isArray(item.zipNames) && item.zipNames.length) {
+              cur.zipNames = [...new Set([...(cur.zipNames || []), ...item.zipNames.map(String)])].slice(0, 6);
+            }
+          }
+        } else if (item.type === 'action') {
+          const tsI = Number(item.ts || Math.floor(Date.now() / 1000));
+          const act = String(item.action || 'action');
+          const actor = String(item.actor || 'system');
+          const summ = String(item.summary || act).slice(0, 240);
+          const eid = String(item.id || `act:${tsI}:${act}:${summ.slice(0, 24)}`);
+          const fp = `${Math.floor(tsI / 5)}|${act}|${actor}|${summ}`;
+          if (byActId.has(eid)) continue;
+          if (actFp.has(fp)) {
+            const prevEv = byActId.get(actFp.get(fp));
+            if (prevEv && item.detail && !prevEv.detail) prevEv.detail = String(item.detail).slice(0, 1200);
+            continue;
+          }
+          const ev = { id: eid, type: 'action', ts: tsI, action: act, actor, summary: summ };
+          if (item.detail) ev.detail = String(item.detail).slice(0, 1200);
+          if (item.meta && typeof item.meta === 'object') ev.meta = item.meta;
+          byActId.set(eid, ev);
+          actFp.set(fp, eid);
+        }
+      }
+    };
+
+    ingest(existing);
+    ingest(incoming);
+
+    const combined = [...byTurn.values(), ...byActId.values()];
+    combined.sort((a, b) => {
+      const dt = Number(a.ts || 0) - Number(b.ts || 0);
+      if (dt !== 0) return dt;
+      const ra = a.type === 'turn' ? 0 : 1;
+      const rb = b.type === 'turn' ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+    return combined.length > MAX_HISTORY_ITEMS ? combined.slice(-MAX_HISTORY_ITEMS) : combined;
+  }
+
+  function archiveCurrentTurn(sess) {
+    if (!sess) return [];
+    const snap = makeTurnHistoryEntry(sess);
+    sess.history = mergeWorkerHistory(sess.history, snap ? [snap] : []);
+    return sess.history;
+  }
+
+  function recordSessionAction(sess, { action, actor = 'panel', summary, detail = '', ts = null, id = null, meta = null }) {
+    if (!sess) return null;
+    archiveCurrentTurn(sess);
+    const tsI = ts ? Number(ts) : Math.floor(Date.now() / 1000);
+    const act = String(action || 'action');
+    const summ = String(summary || act).slice(0, 240);
+    const ev = {
+      id: id ? String(id) : `act:${tsI}:${act}:${Math.random().toString(36).slice(2, 8)}`,
+      type: 'action',
+      ts: tsI,
+      action: act,
+      actor: String(actor || 'panel'),
+      summary: summ,
+    };
+    if (detail) ev.detail = String(detail).slice(0, 1200);
+    if (meta && typeof meta === 'object') ev.meta = meta;
+    sess.history = mergeWorkerHistory(sess.history, [ev]);
+    return ev;
+  }
+
   function persistState() {
     try {
       const slimSessions = {};
       for (const [k, s] of Object.entries(state.sessions)) {
+        const slimHistory = Array.isArray(s.history)
+          ? s.history.slice(-MAX_HISTORY_ITEMS).map((h) =>
+              h && h.type === 'turn'
+                ? {
+                    ...h,
+                    respFull: String(h.respFull || '').slice(-2000),
+                    steps: Array.isArray(h.steps) ? h.steps : [],
+                  }
+                : h
+            )
+          : [];
         slimSessions[k] = {
           acct: s.acct,
           convId: s.convId || null,
@@ -315,6 +485,7 @@
           kind: s.kind,
           candState: s.candState,
           respId: s.respId,
+          promptHead: String(s.promptHead || '').slice(0, 200),
           stepCount: s.stepCount,
           lastStep: s.lastStep,
           steps: Array.isArray(s.steps) ? s.steps : [],
@@ -327,6 +498,7 @@
           lastPollTs: s.lastPollTs,
           ackedRespId: s.ackedRespId,
           draining: !!s.draining,
+          history: slimHistory,
         };
       }
       localStorage.setItem(
@@ -987,6 +1159,11 @@
       sess.lastStep !== lastStep ||
       JSON.stringify(sess.candState) !== JSON.stringify(candState);
 
+    // Archive the outgoing turn BEFORE switching respId so resume/re-prompt never wipes prior steps or output!
+    if (sess.respId && respId && sess.respId !== respId) {
+      archiveCurrentTurn(sess);
+    }
+
     if (sess.respId !== respId) sess.firstSeenTs = now;
     if (changed || !sess.lastChangeTs) sess.lastChangeTs = now;
 
@@ -1015,6 +1192,7 @@
     }
 
     sess.respId = respId;
+    if (promptHead) sess.promptHead = promptHead;
     sess.candState = candState;
     sess.stepCount = stepCount;
     sess.lastStep = lastStep;
@@ -1027,6 +1205,70 @@
     sess.lastPollTs = now;
     sess.err = null;
     sess.kind = kind;
+    const curTurn = makeTurnHistoryEntry(sess);
+    sess.history = mergeWorkerHistory(sess.history, curTurn ? [curTurn] : []);
+  }
+
+  async function fetchSessionFullHistory(key, maxTurns = 20) {
+    const s = state.sessions[key];
+    if (!s || !s.convId || s.kind === 'FREE' || state.captchaGate.active || state.destroyed) return;
+    try {
+      const r = await batchRpc(
+        s.acct,
+        'hNvQHb',
+        [`c_${s.convId}`, maxTurns, null, 1, [0], [4], null, 1],
+        `/u/${s.acct}/app/${s.convId}`
+      );
+      const turns = Array.isArray(r.parsed?.[0]) ? r.parsed[0] : [];
+      if (!turns.length) return;
+      const incoming = [];
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const t = turns[i];
+        const cand = t?.[3]?.[0]?.[0];
+        const rid = t?.[0]?.[1] || null;
+        if (!rid) continue;
+        const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 200);
+        const respText = String(cand?.[1]?.[0] || '');
+        const rawSteps = Array.isArray(cand?.[37]?.[1]) ? cand[37][1] : [];
+        const steps = rawSteps.map((st, idx) => ({
+          idx: idx + 1,
+          title: String(st?.[6] || st?.[0]?.[0] || '').trim(),
+        }));
+        const rawTurn = JSON.stringify(t);
+        const zipNames = [...new Set(rawTurn.match(/[A-Za-z0-9._-]+\.zip/g) || [])]
+          .filter((z) => !z.startsWith('u003d'))
+          .slice(0, 6);
+        const tsSec = Array.isArray(t?.[4]) ? Number(t[4][0]) : 0;
+        const cs = cand?.[8] || null;
+        const respTail = respText.slice(-300).replace(/\s+/g, ' ').trim();
+        let tKind = cs && cs[0] === 1 ? 'WORKING' : cs && cs[0] === 2 ? 'DONE' : 'UNKNOWN';
+        if (cs && cs[0] === 2) {
+          if (zipNames.length > 0 && /contribution\.usercontent\.google\.com\/download/.test(rawTurn)) tKind = 'DONE+DL';
+          else if (APPROVAL_TAIL_RE.test(respTail)) tKind = 'APPROVAL';
+          else if (RESUME_TAIL_RE.test(respTail)) tKind = 'RESUME';
+        }
+        incoming.push({
+          id: `turn:${rid}`,
+          type: 'turn',
+          ts: tsSec || Math.floor(Date.now() / 1000) - i * 60,
+          updatedTs: tsSec || Math.floor(Date.now() / 1000),
+          respId: String(rid),
+          kind: tKind,
+          promptHead,
+          stepCount: steps.length,
+          lastStep: steps.length ? steps[steps.length - 1].title : '',
+          steps,
+          respTail,
+          respFull: respText.slice(-MAX_HISTORY_RESP_CHARS),
+          zipNames,
+        });
+      }
+      if (incoming.length) {
+        s.history = mergeWorkerHistory(s.history, incoming);
+        persistState();
+        if (state.drawerKey === key) renderModals();
+      }
+    } catch (_) {}
   }
 
   async function pollAllSessions(singleKey = null) {
@@ -1433,6 +1675,16 @@
               }
               addLog(res.ok ? 'ok' : 'warn', `Auto-declined "Hand off tasks to Gemini" ("${declineQuery}") on ${act.name} (u/${acct}).`);
               if (res.ok) {
+                const sObj = state.sessions[`${acct}:${act.convId}`];
+                if (sObj) {
+                  recordSessionAction(sObj, {
+                    action: 'auto_decline_handoff',
+                    actor: 'panel',
+                    summary: `Auto-declined "Hand off tasks to Gemini" ("${declineQuery}")`,
+                    detail: cardTxt.slice(0, 300),
+                  });
+                  persistState();
+                }
                 await sleep(2000);
                 await pollAllSessions(`${acct}:${act.convId}`);
               }
@@ -1455,6 +1707,16 @@
               }
               addLog(res.ok ? 'warn' : 'err', `Auto-denied Google Drive/Apps connector ("${denyQuery}") on ${act.name} (u/${acct}).`);
               if (res.ok) {
+                const sObj = state.sessions[`${acct}:${act.convId}`];
+                if (sObj) {
+                  recordSessionAction(sObj, {
+                    action: 'auto_deny_drive',
+                    actor: 'panel',
+                    summary: `Auto-denied Google Drive/Apps connector ("${denyQuery}")`,
+                    detail: cardTxt.slice(0, 300),
+                  });
+                  persistState();
+                }
                 await sleep(2000);
                 await pollAllSessions(`${acct}:${act.convId}`);
               }
@@ -1470,6 +1732,16 @@
               }
               if (res.ok) {
                 addLog('ok', `API-approved "${actionQuery}" on ${act.name} (u/${acct}) @ 4 Neon High.`);
+                const sObj = state.sessions[`${acct}:${act.convId}`];
+                if (sObj) {
+                  recordSessionAction(sObj, {
+                    action: 'auto_approve',
+                    actor: 'panel',
+                    summary: `Auto-approved confirmation ("${actionQuery}")`,
+                    detail: cardTxt.slice(0, 300),
+                  });
+                  persistState();
+                }
                 await sleep(2000);
                 await pollAllSessions(`${acct}:${act.convId}`);
               } else {
@@ -1559,7 +1831,7 @@
   // =========================================================================
   // 8. Compact Dark Telemetry Stylesheet (loaded from panel/panel.css)
   // =========================================================================
-  const PANEL_CSS = "html, body {\n  margin: 0 !important;\n  padding: 0 !important;\n  background: #0b0f17 !important;\n  color: #e6edf7 !important;\n  font-family: Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif !important;\n  height: 100% !important;\n  overflow: hidden !important;\n}\n#zed-fleet-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  display: flex;\n  flex-direction: column;\n  background: #0b0f17;\n  color: #e6edf7;\n  font-size: 12.5px;\n  line-height: 1.35;\n}\n#zed-fleet-root * { box-sizing: border-box; }\n.zf-topbar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 14px;\n  background: #111827;\n  border-bottom: 1px solid #1f2937;\n  flex-shrink: 0;\n}\n.zf-brand {\n  font-weight: 700;\n  font-size: 14px;\n  color: #f8fafc;\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  margin-right: 4px;\n}\n.zf-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 7px #22c55e; }\n.zf-dot.paused { background: #f59e0b; box-shadow: 0 0 7px #f59e0b; }\n.zf-dot.captcha { background: #ef4444; box-shadow: 0 0 9px #ef4444; }\n.zf-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }\n.zf-pill {\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11.5px;\n  font-weight: 600;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n  cursor: pointer;\n  user-select: none;\n}\n.zf-pill.active { border-color: #60a5fa; background: #1d4ed8; color: #fff; }\n.zf-pill.working { color: #4ade80; border-color: #166534; background: #052e16; }\n.zf-pill.dl { color: #38bdf8; border-color: #0369a1; background: #082f49; }\n.zf-pill.approval { color: #fb923c; border-color: #c2410c; background: #431407; }\n.zf-pill.resume { color: #facc15; border-color: #a16207; background: #422006; }\n.zf-pill.zombie { color: #f87171; border-color: #b91c1c; background: #450a0a; }\n.zf-pill.free { color: #a78bfa; border-color: #5b21b6; background: #2e1065; }\n.zf-spacer { flex: 1; }\n.zf-btn {\n  padding: 4px 9px;\n  border-radius: 6px;\n  border: 1px solid #334155;\n  background: #1e293b;\n  color: #e2e8f0;\n  font-size: 11.5px;\n  font-weight: 600;\n  cursor: pointer;\n  transition: background 0.12s;\n}\n.zf-btn:hover { background: #334155; }\n.zf-btn:disabled { opacity: 0.4; cursor: not-allowed; }\n.zf-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }\n.zf-btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }\n.zf-btn.ok { background: #059669; border-color: #10b981; color: #fff; }\n.zf-btn.xs { padding: 2px 7px; font-size: 11px; }\n\n.zf-main {\n  flex: 1;\n  overflow-y: auto;\n  overflow-anchor: none;\n  padding: 10px 14px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n.zf-section-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  margin-bottom: 6px;\n}\n.zf-section-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.7px;\n  color: #94a3b8;\n}\n\n/* Ultra-Compact Account Quota Cards */\n.zf-acct-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));\n  gap: 7px;\n}\n.zf-acct-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-acct-card.dasher { opacity: 0.55; border-style: dashed; }\n.zf-acct-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-acct-left { display: flex; align-items: baseline; gap: 5px; min-width: 0; }\n.zf-acct-id { font-weight: 700; font-size: 12.5px; color: #f8fafc; flex-shrink: 0; }\n.zf-acct-email { font-size: 10.5px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.zf-plan-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  flex-shrink: 0;\n}\n.zf-plan-ultra { background: #064e3b; color: #6ee7b7; border: 1px solid #059669; }\n.zf-plan-pro { background: #1e3a8a; color: #93c5fd; border: 1px solid #2563eb; }\n.zf-plan-other { background: #1f2937; color: #9ca3af; border: 1px solid #374151; }\n\n.zf-quota-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }\n.zf-qcol { display: flex; flex-direction: column; gap: 2px; }\n.zf-qmeta { display: flex; justify-content: space-between; font-size: 10.5px; color: #cbd5e1; }\n.zf-qreset { color: #f87171; font-weight: 700; font-size: 10px; }\n.zf-bar-track { height: 4px; border-radius: 999px; background: #1e293b; overflow: hidden; }\n.zf-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }\n.zf-bar-low { background: #22c55e; }\n.zf-bar-mid { background: #f59e0b; }\n.zf-bar-high { background: #ef4444; }\n\n.zf-acct-row3 {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  font-size: 10.5px;\n  color: #94a3b8;\n  padding-top: 2px;\n  border-top: 1px solid #1a2234;\n}\n.zf-drain-tag { color: #fbbf24; font-weight: 600; }\n.zf-wbtns { display: flex; gap: 4px; flex-shrink: 0; }\n\n/* Compact Filter Bar */\n.zf-controls-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 6px 10px;\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n}\n.zf-input, .zf-select {\n  background: #0f172a;\n  color: #f1f5f9;\n  border: 1px solid #334155;\n  border-radius: 6px;\n  padding: 4px 8px;\n  font-size: 11.5px;\n  font-family: inherit;\n}\n.zf-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer; user-select: none; }\n\n/* Clean Session Grid (Status Update Line + Inspect Only) */\n.zf-sess-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));\n  gap: 8px;\n}\n.zf-sess-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-sess-card.kind-WORKING { border-left: 3px solid #22c55e; }\n.zf-sess-card.kind-DONE-DL { border-left: 3px solid #38bdf8; }\n.zf-sess-card.kind-APPROVAL { border-left: 3px solid #fb923c; box-shadow: 0 0 0 1px rgba(251,146,60,0.35); }\n.zf-sess-card.kind-RESUME { border-left: 3px solid #facc15; }\n.zf-sess-card.kind-ZOMBIE { border-left: 3px solid #ef4444; }\n.zf-sess-card.kind-IDLE { border-left: 3px solid #475569; opacity: 0.8; }\n.zf-sess-card.kind-FREE { border-left: 3px solid #7c3aed; opacity: 0.78; border-style: dashed; }\n.zf-sess-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }\n.zf-acct-chip { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; flex-shrink: 0; }\n.zf-sess-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; flex-shrink: 0; }\n.zf-proj-badge {\n  font-size: 10px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 4px;\n  border: 1px solid #334155;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  max-width: 110px;\n}\n.zf-sess-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }\n.zf-state-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  white-space: nowrap;\n}\n.zf-st-WORKING { background: #052e16; color: #4ade80; border: 1px solid #166534; }\n.zf-st-DONE-DL { background: #082f49; color: #38bdf8; border: 1px solid #0284c7; }\n.zf-st-APPROVAL { background: #431407; color: #fb923c; border: 1px solid #ea580c; }\n.zf-st-RESUME { background: #422006; color: #facc15; border: 1px solid #ca8a04; }\n.zf-st-ZOMBIE { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }\n.zf-st-IDLE { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }\n.zf-st-FREE { background: #2e1065; color: #c4b5fd; border: 1px solid #6d28d9; }\n.zf-st-DRAIN { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }\n.zf-st-ERROR, .zf-st-UNKNOWN { background: #27272a; color: #a1a1aa; border: 1px solid #52525b; }\n\n.zf-step-line {\n  background: #0f172a;\n  border: 1px solid #1e293b;\n  border-radius: 5px;\n  padding: 5px 8px;\n  font-size: 11.5px;\n  color: #e2e8f0;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.zf-step-line.idle { color: #94a3b8; }\n.zf-sess-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: #64748b; }\n\n.zf-log-panel {\n  background: #0f172a;\n  border: 1px solid #1f2937;\n  border-radius: 7px;\n  padding: 6px 9px;\n  max-height: 110px;\n  overflow-y: auto;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 10.5px;\n}\n.zf-log-row { padding: 1px 0; display: flex; gap: 7px; }\n.zf-log-ts { color: #64748b; flex-shrink: 0; }\n.zf-log-ok { color: #4ade80; }\n.zf-log-warn { color: #fbbf24; }\n.zf-log-err { color: #f87171; }\n.zf-log-info { color: #cbd5e1; }\n\n.zf-overlay {\n  position: fixed;\n  inset: 0;\n  background: rgba(2, 6, 23, 0.78);\n  z-index: 2147483500;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 20px;\n}\n.zf-modal {\n  background: #111827;\n  border: 1px solid #334155;\n  border-radius: 10px;\n  padding: 16px 18px;\n  max-width: 680px;\n  width: 100%;\n  max-height: 85vh;\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  box-shadow: 0 20px 50px rgba(0,0,0,0.6);\n}\n.zf-modal.captcha { border-color: #ef4444; box-shadow: 0 0 30px rgba(239,68,68,0.35); }\n.zf-pre {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 9px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 11px;\n  white-space: pre-wrap;\n  word-break: break-word;\n  max-height: 300px;\n  overflow-y: auto;\n  color: #cbd5e1;\n  margin: 0;\n}\n.zf-res-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));\n  gap: 7px;\n}\n.zf-res-card {\n  background: #111827;\n  border: 1px solid #1e293b;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-res-card.compute {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0f1b2d 0%, #111827 100%);\n}\n.zf-res-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.zf-res-title {\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #e2e8f0;\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n.zf-lane-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  letter-spacing: 0.03em;\n  background: #1e293b;\n  color: #93c5fd;\n}\n.zf-lane-tag.b1 { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }\n.zf-lane-tag.b2-held { background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid rgba(100,116,139,0.35); }\n.zf-lane-tag.b2-active { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }\n.zf-lane-tag.compute { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }\n.zf-res-sub {\n  font-size: 10px;\n  color: #94a3b8;\n}\n.zf-res-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n}\n.zf-rchip {\n  font-size: 10px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  padding: 2px 6px;\n  border-radius: 5px;\n  border: 1px solid #334155;\n  background: #0b1220;\n  color: #cbd5e1;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n.zf-rchip.ok { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.09); }\n.zf-rchip.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.10); }\n.zf-rchip.miss { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.10); }\n.zf-rchip.dim { border-color: #1e293b; color: #64748b; background: #0f172a; }\n.zf-rchip.cu { border-color: rgba(56,189,248,0.45); color: #7dd3fc; background: rgba(56,189,248,0.09); }\n.zf-rchip.cu-busy { border-color: rgba(34,197,94,0.55); color: #86efac; background: rgba(34,197,94,0.14); }\n.zf-gap-btn {\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 8px;\n  border-radius: 999px;\n  border: 1px solid rgba(245,158,11,0.55);\n  background: rgba(245,158,11,0.14);\n  color: #fcd34d;\n  cursor: pointer;\n}\n.zf-gap-btn:hover { background: rgba(245,158,11,0.24); }\n.zf-gap-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-workers-divider {\n  border: 0;\n  border-top: 1px solid #1e293b;\n  margin: 14px 0 12px 0;\n  position: relative;\n}\n.zf-svc-chip {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  letter-spacing: 0.02em;\n}\n.zf-svc-chip.pi-api { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.38); }\n.zf-svc-chip.pi-oauth { background: rgba(139,92,246,0.16); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.38); }\n.zf-svc-chip.agy { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.38); }\n.zf-svc-chip.colab { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.40); }\n.zf-sess-card.compute-card {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0d1929 0%, #111827 100%);\n}\n.zf-sess-card.compute-card.kind-WORKING {\n  border-color: #38bdf8;\n}\n";
+  const PANEL_CSS = "html, body {\n  margin: 0 !important;\n  padding: 0 !important;\n  background: #0b0f17 !important;\n  color: #e6edf7 !important;\n  font-family: Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif !important;\n  height: 100% !important;\n  overflow: hidden !important;\n}\n#zed-fleet-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  display: flex;\n  flex-direction: column;\n  background: #0b0f17;\n  color: #e6edf7;\n  font-size: 12.5px;\n  line-height: 1.35;\n}\n#zed-fleet-root * { box-sizing: border-box; }\n.zf-topbar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 8px 14px;\n  background: #111827;\n  border-bottom: 1px solid #1f2937;\n  flex-shrink: 0;\n}\n.zf-brand {\n  font-weight: 700;\n  font-size: 14px;\n  color: #f8fafc;\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  margin-right: 4px;\n}\n.zf-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 7px #22c55e; }\n.zf-dot.paused { background: #f59e0b; box-shadow: 0 0 7px #f59e0b; }\n.zf-dot.captcha { background: #ef4444; box-shadow: 0 0 9px #ef4444; }\n.zf-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }\n.zf-pill {\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11.5px;\n  font-weight: 600;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n  cursor: pointer;\n  user-select: none;\n}\n.zf-pill.active { border-color: #60a5fa; background: #1d4ed8; color: #fff; }\n.zf-pill.working { color: #4ade80; border-color: #166534; background: #052e16; }\n.zf-pill.dl { color: #38bdf8; border-color: #0369a1; background: #082f49; }\n.zf-pill.approval { color: #fb923c; border-color: #c2410c; background: #431407; }\n.zf-pill.resume { color: #facc15; border-color: #a16207; background: #422006; }\n.zf-pill.zombie { color: #f87171; border-color: #b91c1c; background: #450a0a; }\n.zf-pill.free { color: #a78bfa; border-color: #5b21b6; background: #2e1065; }\n.zf-spacer { flex: 1; }\n.zf-btn {\n  padding: 4px 9px;\n  border-radius: 6px;\n  border: 1px solid #334155;\n  background: #1e293b;\n  color: #e2e8f0;\n  font-size: 11.5px;\n  font-weight: 600;\n  cursor: pointer;\n  transition: background 0.12s;\n}\n.zf-btn:hover { background: #334155; }\n.zf-btn:disabled { opacity: 0.4; cursor: not-allowed; }\n.zf-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }\n.zf-btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }\n.zf-btn.ok { background: #059669; border-color: #10b981; color: #fff; }\n.zf-btn.xs { padding: 2px 7px; font-size: 11px; }\n\n.zf-main {\n  flex: 1;\n  overflow-y: auto;\n  overflow-anchor: none;\n  padding: 10px 14px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n.zf-section-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  margin-bottom: 6px;\n}\n.zf-section-title {\n  font-size: 11px;\n  font-weight: 700;\n  text-transform: uppercase;\n  letter-spacing: 0.7px;\n  color: #94a3b8;\n}\n\n/* Ultra-Compact Account Quota Cards */\n.zf-acct-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));\n  gap: 7px;\n}\n.zf-acct-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-acct-card.dasher { opacity: 0.55; border-style: dashed; }\n.zf-acct-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-acct-left { display: flex; align-items: baseline; gap: 5px; min-width: 0; }\n.zf-acct-id { font-weight: 700; font-size: 12.5px; color: #f8fafc; flex-shrink: 0; }\n.zf-acct-email { font-size: 10.5px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.zf-plan-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  flex-shrink: 0;\n}\n.zf-plan-ultra { background: #064e3b; color: #6ee7b7; border: 1px solid #059669; }\n.zf-plan-pro { background: #1e3a8a; color: #93c5fd; border: 1px solid #2563eb; }\n.zf-plan-other { background: #1f2937; color: #9ca3af; border: 1px solid #374151; }\n\n.zf-quota-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }\n.zf-qcol { display: flex; flex-direction: column; gap: 2px; }\n.zf-qmeta { display: flex; justify-content: space-between; font-size: 10.5px; color: #cbd5e1; }\n.zf-qreset { color: #f87171; font-weight: 700; font-size: 10px; }\n.zf-bar-track { height: 4px; border-radius: 999px; background: #1e293b; overflow: hidden; }\n.zf-bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }\n.zf-bar-low { background: #22c55e; }\n.zf-bar-mid { background: #f59e0b; }\n.zf-bar-high { background: #ef4444; }\n\n.zf-acct-row3 {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  font-size: 10.5px;\n  color: #94a3b8;\n  padding-top: 2px;\n  border-top: 1px solid #1a2234;\n}\n.zf-drain-tag { color: #fbbf24; font-weight: 600; }\n.zf-wbtns { display: flex; gap: 4px; flex-shrink: 0; }\n\n/* Compact Filter Bar */\n.zf-controls-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 8px;\n  padding: 6px 10px;\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n}\n.zf-input, .zf-select {\n  background: #0f172a;\n  color: #f1f5f9;\n  border: 1px solid #334155;\n  border-radius: 6px;\n  padding: 4px 8px;\n  font-size: 11.5px;\n  font-family: inherit;\n}\n.zf-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer; user-select: none; }\n\n/* Clean Session Grid (Status Update Line + Inspect Only) */\n.zf-sess-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));\n  gap: 8px;\n}\n.zf-sess-card {\n  background: #111827;\n  border: 1px solid #1f2937;\n  border-radius: 8px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-sess-card.kind-WORKING { border-left: 3px solid #22c55e; }\n.zf-sess-card.kind-DONE-DL { border-left: 3px solid #38bdf8; }\n.zf-sess-card.kind-APPROVAL { border-left: 3px solid #fb923c; box-shadow: 0 0 0 1px rgba(251,146,60,0.35); }\n.zf-sess-card.kind-RESUME { border-left: 3px solid #facc15; }\n.zf-sess-card.kind-ZOMBIE { border-left: 3px solid #ef4444; }\n.zf-sess-card.kind-IDLE { border-left: 3px solid #475569; opacity: 0.8; }\n.zf-sess-card.kind-FREE { border-left: 3px solid #7c3aed; opacity: 0.78; border-style: dashed; }\n.zf-sess-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }\n.zf-sess-left { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }\n.zf-acct-chip { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; flex-shrink: 0; }\n.zf-sess-name { font-weight: 700; color: #f8fafc; font-size: 12.5px; flex-shrink: 0; }\n.zf-proj-badge {\n  font-size: 10px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 4px;\n  border: 1px solid #334155;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  max-width: 110px;\n}\n.zf-sess-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }\n.zf-state-badge {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 6px;\n  border-radius: 999px;\n  text-transform: uppercase;\n  white-space: nowrap;\n}\n.zf-st-WORKING { background: #052e16; color: #4ade80; border: 1px solid #166534; }\n.zf-st-DONE-DL { background: #082f49; color: #38bdf8; border: 1px solid #0284c7; }\n.zf-st-APPROVAL { background: #431407; color: #fb923c; border: 1px solid #ea580c; }\n.zf-st-RESUME { background: #422006; color: #facc15; border: 1px solid #ca8a04; }\n.zf-st-ZOMBIE { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }\n.zf-st-IDLE { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }\n.zf-st-FREE { background: #2e1065; color: #c4b5fd; border: 1px solid #6d28d9; }\n.zf-st-DRAIN { background: #451a03; color: #fbbf24; border: 1px solid #d97706; }\n.zf-st-ERROR, .zf-st-UNKNOWN { background: #27272a; color: #a1a1aa; border: 1px solid #52525b; }\n\n.zf-step-line {\n  background: #0f172a;\n  border: 1px solid #1e293b;\n  border-radius: 5px;\n  padding: 5px 8px;\n  font-size: 11.5px;\n  color: #e2e8f0;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.zf-step-line.idle { color: #94a3b8; }\n.zf-sess-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: #64748b; }\n\n.zf-log-panel {\n  background: #0f172a;\n  border: 1px solid #1f2937;\n  border-radius: 7px;\n  padding: 6px 9px;\n  max-height: 110px;\n  overflow-y: auto;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 10.5px;\n}\n.zf-log-row { padding: 1px 0; display: flex; gap: 7px; }\n.zf-log-ts { color: #64748b; flex-shrink: 0; }\n.zf-log-ok { color: #4ade80; }\n.zf-log-warn { color: #fbbf24; }\n.zf-log-err { color: #f87171; }\n.zf-log-info { color: #cbd5e1; }\n\n.zf-overlay {\n  position: fixed;\n  inset: 0;\n  background: rgba(2, 6, 23, 0.78);\n  z-index: 2147483500;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 20px;\n}\n.zf-modal {\n  background: #111827;\n  border: 1px solid #334155;\n  border-radius: 10px;\n  padding: 16px 18px;\n  max-width: 780px;\n  width: 100%;\n  max-height: 88vh;\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  box-shadow: 0 20px 50px rgba(0,0,0,0.6);\n}\n.zf-hist-list {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n  max-height: 360px;\n  overflow-y: auto;\n  padding-right: 2px;\n}\n.zf-hist-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-hist-item.turn { border-left: 3px solid #3b82f6; }\n.zf-hist-item.turn.current { border-left: 3px solid #22c55e; }\n.zf-hist-item.action { border-left: 3px solid #f59e0b; background: #121622; }\n.zf-hist-item.action.act-approve { border-left-color: #10b981; }\n.zf-hist-item.action.act-resume { border-left-color: #facc15; }\n.zf-hist-item.action.act-danger { border-left-color: #ef4444; }\n.zf-hist-item.action.act-manual { border-left-color: #a78bfa; }\n.zf-hist-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n  font-size: 11px;\n}\n.zf-hist-title { font-weight: 700; color: #e2e8f0; }\n.zf-hist-ts { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #64748b; }\n.zf-hist-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  background: #1e293b;\n  color: #cbd5e1;\n  border: 1px solid #334155;\n}\n.zf-hist-tag.act-resume { background: #422006; color: #fde047; border-color: #a16207; }\n.zf-hist-tag.act-approve { background: #064e3b; color: #6ee7b7; border-color: #059669; }\n.zf-hist-tag.act-danger { background: #450a0a; color: #fca5a5; border-color: #b91c1c; }\n.zf-hist-tag.act-manual { background: #2e1065; color: #d8b4fe; border-color: #7c3aed; }\n.zf-hist-sub { font-size: 10.5px; color: #94a3b8; word-break: break-word; }\n.zf-hist-note-row {\n  display: flex;\n  gap: 6px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n.zf-modal.captcha { border-color: #ef4444; box-shadow: 0 0 30px rgba(239,68,68,0.35); }\n.zf-pre {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 9px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  font-size: 11px;\n  white-space: pre-wrap;\n  word-break: break-word;\n  max-height: 300px;\n  overflow-y: auto;\n  color: #cbd5e1;\n  margin: 0;\n}\n.zf-res-grid {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));\n  gap: 7px;\n}\n.zf-res-card {\n  background: #111827;\n  border: 1px solid #1e293b;\n  border-radius: 8px;\n  padding: 7px 9px;\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n.zf-res-card.compute {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0f1b2d 0%, #111827 100%);\n}\n.zf-res-hdr {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.zf-res-title {\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #e2e8f0;\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n.zf-lane-tag {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  text-transform: uppercase;\n  letter-spacing: 0.03em;\n  background: #1e293b;\n  color: #93c5fd;\n}\n.zf-lane-tag.b1 { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }\n.zf-lane-tag.b2-held { background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid rgba(100,116,139,0.35); }\n.zf-lane-tag.b2-active { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }\n.zf-lane-tag.compute { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }\n.zf-res-sub {\n  font-size: 10px;\n  color: #94a3b8;\n}\n.zf-res-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n}\n.zf-rchip {\n  font-size: 10px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  padding: 2px 6px;\n  border-radius: 5px;\n  border: 1px solid #334155;\n  background: #0b1220;\n  color: #cbd5e1;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n.zf-rchip.ok { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.09); }\n.zf-rchip.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.10); }\n.zf-rchip.miss { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.10); }\n.zf-rchip.dim { border-color: #1e293b; color: #64748b; background: #0f172a; }\n.zf-rchip.cu { border-color: rgba(56,189,248,0.45); color: #7dd3fc; background: rgba(56,189,248,0.09); }\n.zf-rchip.cu-busy { border-color: rgba(34,197,94,0.55); color: #86efac; background: rgba(34,197,94,0.14); }\n.zf-gap-btn {\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 8px;\n  border-radius: 999px;\n  border: 1px solid rgba(245,158,11,0.55);\n  background: rgba(245,158,11,0.14);\n  color: #fcd34d;\n  cursor: pointer;\n}\n.zf-gap-btn:hover { background: rgba(245,158,11,0.24); }\n.zf-gap-item {\n  background: #0b0f17;\n  border: 1px solid #1e293b;\n  border-radius: 6px;\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n.zf-workers-divider {\n  border: 0;\n  border-top: 1px solid #1e293b;\n  margin: 14px 0 12px 0;\n  position: relative;\n}\n.zf-svc-chip {\n  font-size: 9.5px;\n  font-weight: 700;\n  padding: 1px 5px;\n  border-radius: 4px;\n  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n  letter-spacing: 0.02em;\n}\n.zf-svc-chip.pi-api { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.38); }\n.zf-svc-chip.pi-oauth { background: rgba(139,92,246,0.16); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.38); }\n.zf-svc-chip.agy { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.38); }\n.zf-svc-chip.colab { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.40); }\n.zf-sess-card.compute-card {\n  border-color: #1e3a5f;\n  background: linear-gradient(180deg, #0d1929 0%, #111827 100%);\n}\n.zf-sess-card.compute-card.kind-WORKING {\n  border-color: #38bdf8;\n}\n";
 
   // =========================================================================
   // 9. Mount & Reactive Renderers (Zero innerHTML)
@@ -2372,6 +2644,7 @@
                     state.drawerKey = key;
                     renderModals();
                     pollAllSessions(key).catch(() => {});
+                    fetchSessionFullHistory(key).catch(() => {});
                   },
                 })
               : null
@@ -2515,6 +2788,7 @@
 
     if (state.drawerKey && state.sessions[state.drawerKey]) {
       const s = state.sessions[state.drawerKey];
+      const drawerKeySnap = state.drawerKey;
       const displaySteps = Array.isArray(s.steps) ? s.steps.slice() : [];
       const reportedCount = Number(s.stepCount || 0);
       if (s.lastStep && reportedCount > 0) {
@@ -2526,6 +2800,117 @@
       }
       const totalStepCount = Math.max(reportedCount, displaySteps.length);
       const stepsText = displaySteps.map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
+
+      // Merge current turn live state into the worker's chronological history without mutating order
+      const curTurnSnap = makeTurnHistoryEntry({
+        ...s,
+        steps: displaySteps,
+        stepCount: totalStepCount,
+      });
+      const historyList = mergeWorkerHistory(s.history, curTurnSnap ? [curTurnSnap] : []);
+      const turnItems = historyList.filter((h) => h.type === 'turn');
+      const actionItems = historyList.filter((h) => h.type === 'action');
+      const cumulativeSteps = turnItems.reduce(
+        (acc, t) => acc + Math.max(Number(t.stepCount || 0), Array.isArray(t.steps) ? t.steps.length : 0),
+        0
+      );
+
+      const fmtHistTs = (tsSec) => {
+        const n = Number(tsSec || 0);
+        if (!n) return '—';
+        try {
+          return new Date(n * 1000).toLocaleTimeString('en-US', { hour12: false });
+        } catch (_) {
+          return String(n);
+        }
+      };
+
+      const actionTone = (act) => {
+        const a = String(act || '').toLowerCase();
+        if (a.includes('manual') || a === 'note') return 'act-manual';
+        if (a.includes('resume') || a.includes('continue') || a.includes('backoff') || a.includes('hold')) return 'act-resume';
+        if (a.includes('deny') || a.includes('abort') || a.includes('zombie') || a.includes('janitor')) return 'act-danger';
+        if (a.includes('approve') || a.includes('download') || a.includes('ack') || a.includes('start') || a.includes('new_worker')) return 'act-approve';
+        return '';
+      };
+
+      let turnNum = 0;
+      const historyNodes = historyList.map((item) => {
+        if (item.type === 'action') {
+          const tone = actionTone(item.action);
+          return el(
+            'div',
+            { className: `zf-hist-item action ${tone}` },
+            el(
+              'div',
+              { className: 'zf-hist-hdr' },
+              el(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                el('span', { className: `zf-hist-tag ${tone}`, text: `${item.actor || 'system'} · ${item.action || 'action'}` }),
+                el('span', { className: 'zf-hist-title', text: item.summary || item.action || 'Action' })
+              ),
+              el('span', { className: 'zf-hist-ts', text: fmtHistTs(item.ts) })
+            ),
+            item.detail ? el('div', { className: 'zf-hist-sub', text: item.detail }) : null
+          );
+        }
+        turnNum += 1;
+        const isCurrent = Boolean(s.respId && item.respId && String(item.respId) === String(s.respId));
+        const tSteps = Array.isArray(item.steps) ? item.steps : [];
+        const tCount = Math.max(Number(item.stepCount || 0), tSteps.length);
+        const tStepsStr = tSteps.map((st) => `${st.idx}. ${st.title}`).join('\n');
+        const tOut = String(item.respFull || item.respTail || '').trim();
+        return el(
+          'div',
+          { className: `zf-hist-item turn${isCurrent ? ' current' : ''}` },
+          el(
+            'div',
+            { className: 'zf-hist-hdr' },
+            el(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              el('span', { className: 'zf-hist-tag', text: isCurrent ? `Turn ${turnNum} · CURRENT` : `Turn ${turnNum}` }),
+              el('span', {
+                className: 'zf-hist-title',
+                text: `${item.respId || '—'} · ${item.kind || 'DONE'} · ${tCount} step${tCount === 1 ? '' : 's'}`,
+              }),
+              item.zipNames && item.zipNames.length
+                ? el('span', { className: 'zf-hist-sub', text: `zips: ${item.zipNames.join(', ')}` })
+                : null
+            ),
+            el('span', { className: 'zf-hist-ts', text: fmtHistTs(item.ts) })
+          ),
+          item.promptHead
+            ? el('div', { className: 'zf-hist-sub', text: `Prompt: ${item.promptHead.replace(/\s+/g, ' ').trim()}` })
+            : null,
+          tStepsStr
+            ? el('pre', { className: 'zf-pre', style: { maxHeight: '150px' }, text: tStepsStr })
+            : null,
+          tOut
+            ? el('pre', { className: 'zf-pre', style: { maxHeight: '110px', color: '#94a3b8' }, text: tOut })
+            : null
+        );
+      });
+
+      const noteInput = el('input', {
+        className: 'zf-input',
+        placeholder: 'Log manual action (e.g. Manually clicked Continue after VM pause)…',
+        style: { flex: '1', minWidth: '220px' },
+      });
+
+      const addManualAction = (actTag, defaultSummary) => {
+        const txt = String(noteInput.value || '').trim() || defaultSummary;
+        recordSessionAction(s, {
+          action: actTag,
+          actor: 'user',
+          summary: txt,
+        });
+        persistState();
+        addLog('info', `Logged ${actTag} on ${s.name}: ${txt}`);
+        renderModals();
+      };
+
       const overlay = el(
         'div',
         { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; renderModals(); } } },
@@ -2541,6 +2926,14 @@
               { style: { display: 'flex', gap: '6px' } },
               el('button', {
                 className: 'zf-btn xs',
+                text: 'Refresh History',
+                onClick: () => {
+                  pollAllSessions(drawerKeySnap).catch(() => {});
+                  fetchSessionFullHistory(drawerKeySnap).catch(() => {});
+                },
+              }),
+              el('button', {
+                className: 'zf-btn xs',
                 text: 'Copy ID',
                 onClick: () => { try { navigator.clipboard.writeText(s.convId); addLog('info', `Copied ${s.convId}`); } catch (_) {} },
               }),
@@ -2549,12 +2942,34 @@
           ),
           el('div', {
             style: { fontSize: '11.5px', color: '#94a3b8' },
-            text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
+            text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · Turns: ${turnItems.length} · Total Steps: ${cumulativeSteps} · Actions: ${actionItems.length} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
-          el('div', { className: 'zf-section-title', text: `Status Updates (${totalStepCount})` }),
-          el('pre', { className: 'zf-pre', text: stepsText }),
-          el('div', { className: 'zf-section-title', text: 'Final Output' }),
-          el('pre', { className: 'zf-pre', text: s.respFull || s.respTail || '(empty)' })
+          el('div', { className: 'zf-section-title', text: `Current Turn Status Updates (${totalStepCount})` }),
+          el('pre', { className: 'zf-pre', style: { maxHeight: '160px' }, text: stepsText }),
+          el('div', { className: 'zf-section-title', text: 'Current Turn Output' }),
+          el('pre', { className: 'zf-pre', style: { maxHeight: '120px' }, text: s.respFull || s.respTail || '(empty)' }),
+          el('div', {
+            className: 'zf-section-title',
+            text: `Worker History & Action Log (${turnItems.length} turn${turnItems.length === 1 ? '' : 's'} · ${actionItems.length} action${actionItems.length === 1 ? '' : 's'})`,
+          }),
+          el(
+            'div',
+            { className: 'zf-hist-note-row' },
+            noteInput,
+            el('button', {
+              className: 'zf-btn xs warn',
+              text: '+ Manual Resume',
+              onClick: () => addManualAction('manual_resume', 'Manually resumed / continued worker'),
+            }),
+            el('button', {
+              className: 'zf-btn xs',
+              text: '+ Log Action',
+              onClick: () => addManualAction('manual_action', 'Manual operator intervention'),
+            })
+          ),
+          historyNodes.length
+            ? el('div', { className: 'zf-hist-list' }, ...historyNodes)
+            : el('div', { className: 'zf-hist-sub', text: '(no history recorded yet)' })
         )
       );
       modalLayerEl.appendChild(overlay);
@@ -2612,11 +3027,24 @@
       const m = ev?.data;
       if (!m || typeof m !== 'object' || state.destroyed) return;
       if (m.type === 'ACK') {
+        if (m.historyEvent && m.convId) {
+          const ackKey = `${Number(m.acct)}:${String(m.convId).replace(/^c_/, '')}`;
+          const ackS = state.sessions[ackKey];
+          if (ackS) ackS.history = mergeWorkerHistory(ackS.history, [m.historyEvent]);
+        }
         if (applyAckEntry(m.acct, m.convId, m.respId)) {
           addLog('ok', `Downloaded & marked idle: ${m.name || `u${m.acct}:${String(m.convId).slice(0, 6)}`}.`);
         }
         persistState();
         renderAll();
+      } else if (m.type === 'WORKER_ACTION' && m.event && m.convId) {
+        const actKey = `${Number(m.acct)}:${String(m.convId).replace(/^c_/, '')}`;
+        const actS = state.sessions[actKey];
+        if (actS) {
+          actS.history = mergeWorkerHistory(archiveCurrentTurn(actS), [m.event]);
+          persistState();
+          if (state.drawerKey === actKey) renderModals();
+        }
       } else if (m.type === 'SYNC_ACKED' && m.acked && typeof m.acked === 'object') {
         let changed = 0;
         for (const [k, info] of Object.entries(m.acked)) {
@@ -2649,6 +3077,7 @@
             kind: 'WORKING',
             candState: [1],
             respId: m.respId ? String(m.respId) : null,
+            promptHead: m.promptHead ? String(m.promptHead).slice(0, 200) : '',
             stepCount: 0,
             lastStep: 'Starting turn…',
             steps: [],
@@ -2662,6 +3091,7 @@
             lastPollTs: nowTs,
             ackedRespId: null,
             draining: false,
+            history: m.historyEvent ? [m.historyEvent] : [],
           };
           state.sessions[key] = s;
           const accObj = state.accounts[acct];
@@ -2670,12 +3100,29 @@
           }
         }
         if (s) {
+          // Archive prior turn BEFORE starting the new turn so resume/continue NEVER wipes Inspect history!
+          archiveCurrentTurn(s);
+          if (m.historyEvent && typeof m.historyEvent === 'object') {
+            s.history = mergeWorkerHistory(s.history, [m.historyEvent]);
+          } else {
+            recordSessionAction(s, {
+              action: 'turn_started',
+              actor: 'system',
+              summary: 'Started new turn',
+              ts: nowTs,
+            });
+          }
           s.kind = 'WORKING';
           s.candState = [1];
           if (m.project) s.project = String(m.project);
           if (m.respId) s.respId = String(m.respId);
+          if (m.promptHead) s.promptHead = String(m.promptHead).slice(0, 200);
           s.stepCount = 0;
+          s.steps = [];
+          s.respTail = '';
+          s.respFull = '';
           s.lastStep = 'Starting turn…';
+          s.firstSeenTs = nowTs;
           s.lastChangeTs = nowTs;
           s.lastPollTs = nowTs;
           persistState();
@@ -2798,7 +3245,10 @@
         }
 
         if (!state.sessions[key]) {
-          state.sessions[key] = {
+          const initSteps = Array.isArray(it.steps)
+            ? it.steps
+            : (it.lastStep && it.stepCount ? [{ idx: Number(it.stepCount), title: String(it.lastStep) }] : []);
+          const initSess = {
             acct,
             convId,
             name: wName,
@@ -2807,9 +3257,10 @@
             kind: mappedKind,
             candState: it.candState || null,
             respId: it.respId || null,
+            promptHead: String(it.promptHead || '').slice(0, 200),
             stepCount: Number(it.stepCount || 0),
             lastStep: String(it.lastStep || ''),
-            steps: Array.isArray(it.steps) ? it.steps : (it.lastStep && it.stepCount ? [{ idx: Number(it.stepCount), title: String(it.lastStep) }] : []),
+            steps: initSteps,
             respTail: String(it.respTail || ''),
             respFull: String(it.respFull || ''),
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
@@ -2820,7 +3271,11 @@
             lastPollTs: Number(it.lastPollTs || nowSec),
             ackedRespId: it.ackedRespId || null,
             draining: false,
+            history: [],
           };
+          const firstTurn = convId ? makeTurnHistoryEntry(initSess) : null;
+          initSess.history = mergeWorkerHistory(Array.isArray(it.history) ? it.history : [], firstTurn ? [firstTurn] : []);
+          state.sessions[key] = initSess;
           added++;
         } else {
           const s = state.sessions[key];
@@ -2833,6 +3288,7 @@
             s.lastStep = '';
             s.stepCount = 0;
             s.steps = [];
+            s.history = [];
             s.respId = null;
             s.lastPollTs = nowSec;
           } else {
@@ -2845,9 +3301,14 @@
             const isMeaningful = Boolean(mappedKind && mappedKind !== 'UNKNOWN');
             if (isMeaningful) {
               const isAcked = s.ackedRespId && it.respId && String(it.respId) === String(s.ackedRespId);
-              s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
               const sameResp = !it.respId || (s.respId && String(it.respId) === String(s.respId));
+              // Archive outgoing turn BEFORE switching respId so resume NEVER loses previous steps!
+              if (!sameResp && s.respId) {
+                archiveCurrentTurn(s);
+              }
+              s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
               if (it.respId) s.respId = String(it.respId);
+              if (it.promptHead) s.promptHead = String(it.promptHead).slice(0, 200);
               if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (typeof it.stepCount === 'number' && (it.stepCount > 0 || !sameResp)) s.stepCount = it.stepCount;
               if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
@@ -2871,6 +3332,13 @@
               if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
               s.lastPollTs = nowSec;
+              const curSnap = makeTurnHistoryEntry(s);
+              s.history = mergeWorkerHistory(
+                mergeWorkerHistory(s.history, Array.isArray(it.history) ? it.history : []),
+                curSnap ? [curSnap] : []
+              );
+            } else if (Array.isArray(it.history) && it.history.length) {
+              s.history = mergeWorkerHistory(s.history, it.history);
             }
           }
         }

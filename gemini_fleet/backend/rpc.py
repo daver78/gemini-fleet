@@ -21,6 +21,7 @@ from .state import (
     load_state,
     load_tracked_conversations,
     mark_acked,
+    record_conv_action,
     save_sessions_raw,
     save_state,
 )
@@ -180,6 +181,18 @@ def backend_download(target: dict[str, Any], dest_dir: str, ack: bool = False) -
     dest = os.path.join(dest_dir, fname)
     with open(dest, "wb") as f:
         f.write(raw_bytes)
+    dl_ev = record_conv_action(
+        rec["acct"],
+        rec["convId"],
+        "downloaded",
+        f"Downloaded {fname} ({len(raw_bytes):,} bytes)",
+        actor="watcher" if not ack else "cli",
+        detail=dest,
+        name=rec["name"],
+        project=rec.get("project"),
+        meta={"file": fname, "bytes": len(raw_bytes), "respId": rec.get("respId")},
+        broadcast=True,
+    )
     if ack and rec.get("respId"):
         mark_acked(rec["acct"], rec["convId"], rec["respId"], rec["name"])
     elif rec.get("respId"):
@@ -190,10 +203,26 @@ def backend_download(target: dict[str, Any], dest_dir: str, ack: bool = False) -
             "respId": rec["respId"],
             "name": rec["name"],
         })
-    return {"ok": True, "name": rec["name"], "acct": acct, "respId": rec.get("respId"), "dest": dest, "bytes": len(raw_bytes)}
+    return {
+        "ok": True,
+        "name": rec["name"],
+        "acct": acct,
+        "respId": rec.get("respId"),
+        "dest": dest,
+        "bytes": len(raw_bytes),
+        "historyEvent": dl_ev,
+    }
 
 
-def backend_abort(target: dict[str, Any], resp_id: str | None = None, verify: bool = True) -> dict[str, Any]:
+def backend_abort(
+    target: dict[str, Any],
+    resp_id: str | None = None,
+    verify: bool = True,
+    *,
+    actor: str = "cli",
+    action: str = "manual_abort",
+    reason: str = "",
+) -> dict[str, Any]:
     """Abort a wedged/running turn directly via ``NkpXw`` (``[1] -> [2]``)."""
     if not resp_id:
         scan = backend_scan([target], spacing_ms=50)
@@ -213,6 +242,18 @@ def backend_abort(target: dict[str, Any], resp_id: str | None = None, verify: bo
         return {"ok": False, "error": str(exc), "respId": resp_id}
     if not isinstance(res, dict):
         return {"ok": False, "raw": res}
+    if res.get("ok"):
+        res["historyEvent"] = record_conv_action(
+            acct,
+            cid,
+            action,
+            reason or f"Aborted turn {resp_id} via NkpXw",
+            actor=actor,
+            name=str(target.get("name") or ""),
+            project=target.get("project"),
+            meta={"respId": resp_id},
+            broadcast=True,
+        )
     if verify and res.get("ok"):
         time.sleep(1.5)
         try:

@@ -319,6 +319,11 @@
       sess.lastStep !== lastStep ||
       JSON.stringify(sess.candState) !== JSON.stringify(candState);
 
+    // Archive the outgoing turn BEFORE switching respId so resume/re-prompt never wipes prior steps or output!
+    if (sess.respId && respId && sess.respId !== respId) {
+      archiveCurrentTurn(sess);
+    }
+
     if (sess.respId !== respId) sess.firstSeenTs = now;
     if (changed || !sess.lastChangeTs) sess.lastChangeTs = now;
 
@@ -347,6 +352,7 @@
     }
 
     sess.respId = respId;
+    if (promptHead) sess.promptHead = promptHead;
     sess.candState = candState;
     sess.stepCount = stepCount;
     sess.lastStep = lastStep;
@@ -359,6 +365,70 @@
     sess.lastPollTs = now;
     sess.err = null;
     sess.kind = kind;
+    const curTurn = makeTurnHistoryEntry(sess);
+    sess.history = mergeWorkerHistory(sess.history, curTurn ? [curTurn] : []);
+  }
+
+  async function fetchSessionFullHistory(key, maxTurns = 20) {
+    const s = state.sessions[key];
+    if (!s || !s.convId || s.kind === 'FREE' || state.captchaGate.active || state.destroyed) return;
+    try {
+      const r = await batchRpc(
+        s.acct,
+        'hNvQHb',
+        [`c_${s.convId}`, maxTurns, null, 1, [0], [4], null, 1],
+        `/u/${s.acct}/app/${s.convId}`
+      );
+      const turns = Array.isArray(r.parsed?.[0]) ? r.parsed[0] : [];
+      if (!turns.length) return;
+      const incoming = [];
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const t = turns[i];
+        const cand = t?.[3]?.[0]?.[0];
+        const rid = t?.[0]?.[1] || null;
+        if (!rid) continue;
+        const promptHead = String(t?.[2]?.[0]?.[0] || '').slice(0, 200);
+        const respText = String(cand?.[1]?.[0] || '');
+        const rawSteps = Array.isArray(cand?.[37]?.[1]) ? cand[37][1] : [];
+        const steps = rawSteps.map((st, idx) => ({
+          idx: idx + 1,
+          title: String(st?.[6] || st?.[0]?.[0] || '').trim(),
+        }));
+        const rawTurn = JSON.stringify(t);
+        const zipNames = [...new Set(rawTurn.match(/[A-Za-z0-9._-]+\.zip/g) || [])]
+          .filter((z) => !z.startsWith('u003d'))
+          .slice(0, 6);
+        const tsSec = Array.isArray(t?.[4]) ? Number(t[4][0]) : 0;
+        const cs = cand?.[8] || null;
+        const respTail = respText.slice(-300).replace(/\s+/g, ' ').trim();
+        let tKind = cs && cs[0] === 1 ? 'WORKING' : cs && cs[0] === 2 ? 'DONE' : 'UNKNOWN';
+        if (cs && cs[0] === 2) {
+          if (zipNames.length > 0 && /contribution\.usercontent\.google\.com\/download/.test(rawTurn)) tKind = 'DONE+DL';
+          else if (APPROVAL_TAIL_RE.test(respTail)) tKind = 'APPROVAL';
+          else if (RESUME_TAIL_RE.test(respTail)) tKind = 'RESUME';
+        }
+        incoming.push({
+          id: `turn:${rid}`,
+          type: 'turn',
+          ts: tsSec || Math.floor(Date.now() / 1000) - i * 60,
+          updatedTs: tsSec || Math.floor(Date.now() / 1000),
+          respId: String(rid),
+          kind: tKind,
+          promptHead,
+          stepCount: steps.length,
+          lastStep: steps.length ? steps[steps.length - 1].title : '',
+          steps,
+          respTail,
+          respFull: respText.slice(-MAX_HISTORY_RESP_CHARS),
+          zipNames,
+        });
+      }
+      if (incoming.length) {
+        s.history = mergeWorkerHistory(s.history, incoming);
+        persistState();
+        if (state.drawerKey === key) renderModals();
+      }
+    } catch (_) {}
   }
 
   async function pollAllSessions(singleKey = null) {

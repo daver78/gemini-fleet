@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from ..browser import ab_eval, broadcast_panel_sync
+import hashlib
 from ..config import (
     PANEL_STORAGE_KEY,
     PANEL_SYNC_CHANNEL,
@@ -33,6 +34,246 @@ def save_state(st: dict[str, Any]) -> None:
     """Atomically persist backend conversation state (call inside ``state_lock()``)."""
     st["updatedTs"] = int(time.time())
     atomic_write_json(STATE_FILE, st, sort_keys=True)
+
+
+MAX_HISTORY_ITEMS = 120
+MAX_ARCHIVED_TURN_RESP_CHARS = 4000
+
+
+def _norm_steps(raw_steps: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_steps, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for i, st in enumerate(raw_steps):
+        if isinstance(st, dict):
+            title = str(st.get("title") or "").strip()
+            if title:
+                out.append({"idx": int(st.get("idx") or (i + 1)), "title": title})
+        elif isinstance(st, str) and st.strip():
+            out.append({"idx": i + 1, "title": st.strip()})
+    return out
+
+
+def make_turn_history_entry(rec: dict[str, Any], *, max_resp_chars: int = MAX_ARCHIVED_TURN_RESP_CHARS) -> dict[str, Any] | None:
+    """Build a normalized ``type='turn'`` history snapshot from a conversation/scan dict."""
+    if not isinstance(rec, dict):
+        return None
+    resp_id = rec.get("respId")
+    steps = _norm_steps(rec.get("steps"))
+    step_count = max(int(rec.get("stepCount") or 0), len(steps))
+    last_step = str(rec.get("lastStep") or (steps[-1]["title"] if steps else ""))[:160]
+    resp_full = str(rec.get("respFull") or "")
+    resp_tail = str(rec.get("respTail") or (resp_full[-300:].replace("\n", " ").strip() if resp_full else ""))[:500]
+    if not resp_id and not steps and not resp_tail and not last_step:
+        return None
+    ts = int(rec.get("firstSeenTs") or rec.get("tsSec") or rec.get("ts") or rec.get("lastChangeTs") or time.time())
+    tid = f"turn:{resp_id}" if resp_id else f"turn:ts:{ts}"
+    return {
+        "id": tid,
+        "type": "turn",
+        "ts": ts,
+        "updatedTs": int(rec.get("lastChangeTs") or rec.get("lastPollTs") or ts),
+        "respId": str(resp_id) if resp_id else None,
+        "kind": str(rec.get("kind") or "UNKNOWN"),
+        "promptHead": str(rec.get("promptHead") or "")[:200],
+        "stepCount": step_count,
+        "lastStep": last_step,
+        "steps": steps,
+        "respTail": resp_tail,
+        "respFull": resp_full[-max_resp_chars:] if resp_full else "",
+        "zipNames": [str(z) for z in (rec.get("zipNames") or [])[:6]],
+    }
+
+
+def make_action_history_entry(
+    action: str,
+    summary: str,
+    *,
+    actor: str = "system",
+    detail: str = "",
+    ts: int | None = None,
+    meta: dict[str, Any] | None = None,
+    event_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a normalized ``type='action'`` history event (resume, approve, janitor, manual action, etc.)."""
+    now_i = int(time.time()) if ts is None else int(ts)
+    act = str(action or "action").strip() or "action"
+    act_actor = str(actor or "system").strip() or "system"
+    summ = str(summary or act).strip()[:240]
+    det = str(detail or "").strip()[:1200]
+    if not event_id:
+        digest = hashlib.sha1(f"{now_i // 5}|{act}|{act_actor}|{summ}|{det[:120]}".encode("utf-8")).hexdigest()[:10]
+        event_id = f"act:{now_i}:{act}:{digest}"
+    ev: dict[str, Any] = {
+        "id": str(event_id),
+        "type": "action",
+        "ts": now_i,
+        "action": act,
+        "actor": act_actor,
+        "summary": summ,
+    }
+    if det:
+        ev["detail"] = det
+    if isinstance(meta, dict) and meta:
+        ev["meta"] = dict(meta)
+    return ev
+
+
+def merge_worker_history(
+    existing: list[dict[str, Any]] | None,
+    incoming: list[dict[str, Any]] | None,
+    *,
+    max_items: int = MAX_HISTORY_ITEMS,
+) -> list[dict[str, Any]]:
+    """Chronologically merge and deduplicate turn snapshots + action events without dropping prior history."""
+    by_turn: dict[str, dict[str, Any]] = {}
+    by_act_id: dict[str, dict[str, Any]] = {}
+    act_fp_to_id: dict[tuple[int, str, str, str], str] = {}
+
+    def ingest(raw_list: list[dict[str, Any]] | None) -> None:
+        if not isinstance(raw_list, list):
+            return
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "")
+            if itype == "turn":
+                rid = item.get("respId")
+                key = f"turn:{rid}" if rid else str(item.get("id") or f"turn:ts:{int(item.get('ts') or 0)}")
+                steps = _norm_steps(item.get("steps"))
+                cur = by_turn.get(key)
+                if cur is None:
+                    by_turn[key] = {
+                        "id": key,
+                        "type": "turn",
+                        "ts": int(item.get("ts") or 0),
+                        "updatedTs": int(item.get("updatedTs") or item.get("ts") or 0),
+                        "respId": str(rid) if rid else None,
+                        "kind": str(item.get("kind") or "UNKNOWN"),
+                        "promptHead": str(item.get("promptHead") or "")[:200],
+                        "stepCount": max(int(item.get("stepCount") or 0), len(steps)),
+                        "lastStep": str(item.get("lastStep") or (steps[-1]["title"] if steps else ""))[:160],
+                        "steps": steps,
+                        "respTail": str(item.get("respTail") or "")[:500],
+                        "respFull": str(item.get("respFull") or "")[-MAX_ARCHIVED_TURN_RESP_CHARS:],
+                        "zipNames": [str(z) for z in (item.get("zipNames") or [])[:6]],
+                    }
+                else:
+                    # Preserve earliest non-zero turn start timestamp, richest step list, and latest state
+                    inc_ts = int(item.get("ts") or 0)
+                    if inc_ts > 0 and (cur["ts"] <= 0 or inc_ts < cur["ts"]):
+                        cur["ts"] = inc_ts
+                    inc_upd = int(item.get("updatedTs") or inc_ts)
+                    if inc_upd >= cur["updatedTs"]:
+                        cur["updatedTs"] = inc_upd
+                        if item.get("kind") and item.get("kind") != "UNKNOWN":
+                            cur["kind"] = str(item["kind"])
+                    if item.get("promptHead") and not cur.get("promptHead"):
+                        cur["promptHead"] = str(item["promptHead"])[:200]
+                    if len(steps) >= len(cur["steps"]) and steps:
+                        cur["steps"] = steps
+                    cur["stepCount"] = max(int(cur.get("stepCount") or 0), int(item.get("stepCount") or 0), len(cur["steps"]))
+                    if item.get("lastStep") and (inc_upd >= cur["updatedTs"] or not cur.get("lastStep")):
+                        cur["lastStep"] = str(item["lastStep"])[:160]
+                    inc_full = str(item.get("respFull") or "")
+                    if len(inc_full) >= len(cur.get("respFull") or "") and inc_full:
+                        cur["respFull"] = inc_full[-MAX_ARCHIVED_TURN_RESP_CHARS:]
+                    inc_tail = str(item.get("respTail") or "")
+                    if inc_tail and (len(inc_tail) >= len(cur.get("respTail") or "") or inc_upd >= cur["updatedTs"]):
+                        cur["respTail"] = inc_tail[:500]
+                    if item.get("zipNames"):
+                        merged_z = list(dict.fromkeys(list(cur.get("zipNames") or []) + [str(z) for z in item["zipNames"]]))
+                        cur["zipNames"] = merged_z[:6]
+            elif itype == "action":
+                ts_i = int(item.get("ts") or 0)
+                act = str(item.get("action") or "action")
+                actor = str(item.get("actor") or "system")
+                summ = str(item.get("summary") or act)[:240]
+                eid = str(item.get("id") or f"act:{ts_i}:{act}:{hashlib.sha1(summ.encode('utf-8')).hexdigest()[:8]}")
+                fp = (ts_i // 5, act, actor, summ)
+                if eid in by_act_id:
+                    continue
+                if fp in act_fp_to_id:
+                    prev_ev = by_act_id[act_fp_to_id[fp]]
+                    if item.get("detail") and not prev_ev.get("detail"):
+                        prev_ev["detail"] = str(item["detail"])[:1200]
+                    continue
+                ev: dict[str, Any] = {
+                    "id": eid,
+                    "type": "action",
+                    "ts": ts_i,
+                    "action": act,
+                    "actor": actor,
+                    "summary": summ,
+                }
+                if item.get("detail"):
+                    ev["detail"] = str(item["detail"])[:1200]
+                if isinstance(item.get("meta"), dict) and item["meta"]:
+                    ev["meta"] = dict(item["meta"])
+                by_act_id[eid] = ev
+                act_fp_to_id[fp] = eid
+
+    ingest(existing)
+    ingest(incoming)
+
+    combined = list(by_turn.values()) + list(by_act_id.values())
+    combined.sort(key=lambda e: (int(e.get("ts") or 0), 0 if e.get("type") == "turn" else 1, str(e.get("id") or "")))
+    if len(combined) > max_items:
+        combined = combined[-max_items:]
+    return combined
+
+
+def archive_turn_into_history(prev: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return ``prev['history']`` with ``prev``'s active turn archived so switching ``respId`` never loses history."""
+    if not isinstance(prev, dict):
+        return []
+    snap = make_turn_history_entry(prev)
+    return merge_worker_history(prev.get("history"), [snap] if snap else [])
+
+
+def record_conv_action(
+    acct: int,
+    conv_id: str,
+    action: str,
+    summary: str,
+    *,
+    actor: str = "system",
+    detail: str = "",
+    name: str = "",
+    project: str | None = None,
+    meta: dict[str, Any] | None = None,
+    broadcast: bool = True,
+) -> dict[str, Any]:
+    """Persist an action event into a conversation's Inspect history and optionally broadcast to the live panel."""
+    cid = str(conv_id).replace("c_", "", 1)
+    key = f"{int(acct)}:{cid}"
+    ev = make_action_history_entry(action, summary, actor=actor, detail=detail, meta=meta)
+    with state_lock():
+        st = load_state()
+        convs = st.setdefault("convs", {})
+        cur = convs.get(key) or {
+            "name": name or f"u{int(acct)}_{cid[:6]}",
+            "acct": int(acct),
+            "convId": cid,
+            "project": sanitize_project_name(project),
+            "kind": "UNKNOWN",
+        }
+        if name and not cur.get("name"):
+            cur["name"] = name
+        if project and not cur.get("project"):
+            cur["project"] = sanitize_project_name(project)
+        cur["history"] = merge_worker_history(archive_turn_into_history(cur), [ev])
+        convs[key] = cur
+        save_state(st)
+    if broadcast:
+        broadcast_panel_sync({
+            "type": "WORKER_ACTION",
+            "acct": int(acct),
+            "convId": cid,
+            "name": cur.get("name") or name,
+            "event": ev,
+        })
+    return ev
 
 
 def slot_has_active_lease(entry: dict[str, Any], *, now: float | None = None) -> bool:
@@ -222,17 +463,35 @@ def resolve_target(spec: str, *, include_free: bool = True) -> dict[str, Any]:
     raise SystemExit(f"Unknown conversation target: {spec}")
 
 
-def mark_acked(acct: int, conv_id: str, resp_id: str, name: str = "") -> None:
-    """Record a downloaded/acknowledged response ID and flip the live panel card to ``IDLE``."""
+def mark_acked(acct: int, conv_id: str, resp_id: str, name: str = "", *, actor: str = "cli") -> None:
+    """Record a downloaded/acknowledged response ID, log the ack action, and flip the live panel card to ``IDLE``."""
+    cid = str(conv_id).replace("c_", "", 1)
+    key = f"{int(acct)}:{cid}"
+    ev = make_action_history_entry(
+        "acked",
+        f"Acknowledged deliverable (respId {resp_id})",
+        actor=actor,
+        meta={"respId": str(resp_id)},
+    )
     with state_lock():
         st = load_state()
-        st.setdefault("acked", {})[f"{acct}:{conv_id}"] = {
+        st.setdefault("acked", {})[key] = {
             "name": name,
             "respId": resp_id,
             "ackedTs": int(time.time()),
         }
+        cur = st.setdefault("convs", {}).get(key)
+        if isinstance(cur, dict):
+            cur["history"] = merge_worker_history(archive_turn_into_history(cur), [ev])
         save_state(st)
-    broadcast_panel_sync({"type": "ACK", "acct": acct, "convId": conv_id, "respId": resp_id, "name": name})
+    broadcast_panel_sync({
+        "type": "ACK",
+        "acct": int(acct),
+        "convId": cid,
+        "respId": resp_id,
+        "name": name,
+        "historyEvent": ev,
+    })
 
 
 def tag_project_sessions(
@@ -372,6 +631,10 @@ def push_state_to_panel(
         row_proj = sanitize_project_name(
             r.get("project") or (reg.get("project") if reg else None) or persisted.get("project")
         )
+        merged_history = merge_worker_history(
+            archive_turn_into_history(persisted),
+            r.get("history") if isinstance(r.get("history"), list) else [],
+        )
         payload.append({
             "acct": acct,
             "convId": str(cid),
@@ -380,6 +643,7 @@ def push_state_to_panel(
             "kind": str(raw_kind) if raw_kind else "UNKNOWN",
             "candState": r.get("candState") if r.get("candState") is not None else persisted.get("candState"),
             "respId": r.get("respId") or persisted.get("respId"),
+            "promptHead": str(r.get("promptHead") or persisted.get("promptHead") or "")[:200],
             "stepCount": int(r["stepCount"]) if r.get("stepCount") is not None else int(persisted.get("stepCount") or 0),
             "lastStep": str(r.get("lastStep") or persisted.get("lastStep") or "")[:120],
             "steps": list(r["steps"]) if isinstance(r.get("steps"), list) else list(persisted.get("steps") or []),
@@ -389,6 +653,7 @@ def push_state_to_panel(
             "zipNames": list(r.get("zipNames") or [])[:6],
             "lastChangeTs": r.get("lastChangeTs") or persisted.get("lastChangeTs"),
             "ackedRespId": ack_rid,
+            "history": merged_history,
         })
     js = f"""(() => {{
       const sessions = {json.dumps(payload)};

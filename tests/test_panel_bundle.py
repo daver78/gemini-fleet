@@ -61,10 +61,17 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         self.assertNotIn("steps.slice(-40)", bundle)
         self.assertIn("Array.isArray(it.steps)", bundle)
         self.assertIn("pollAllSessions(key)", bundle)
+        self.assertIn("fetchSessionFullHistory(key)", bundle)
         self.assertIn("displaySteps.push({ idx: reportedCount, title: s.lastStep })", bundle)
+        self.assertIn("archiveCurrentTurn(", bundle)
+        self.assertIn("mergeWorkerHistory(", bundle)
+        self.assertIn("Worker History & Action Log", bundle)
+        self.assertIn("+ Manual Resume", bundle)
         self.assertIn("rawSteps.map", rpc_py)
         self.assertIn('"steps":', state_py)
+        self.assertIn('"history": merged_history', state_py)
         self.assertIn('"steps": steps', watcher_py)
+        self.assertIn("archive_turn_into_history", watcher_py)
 
     def test_backend_scan_fstring_renders_valid_js(self) -> None:
         from unittest import mock

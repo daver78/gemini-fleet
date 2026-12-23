@@ -31,11 +31,15 @@ from .dispatch import (
 )
 from .rpc import backend_abort, backend_download, backend_release_workers, backend_scan
 from .state import (
+    archive_turn_into_history,
     load_sessions_raw,
     load_state,
     load_tracked_conversations,
+    make_turn_history_entry,
+    merge_worker_history,
     push_hydrated_state_to_panel,
     push_state_to_panel,
+    record_conv_action,
     save_sessions_raw,
     save_state,
 )
@@ -228,27 +232,39 @@ def classify_and_update_state(
                 err_streak = int(prev.get("errStreak") or 0) + 1
                 kind = str(prev.get("kind") or "UNKNOWN") if prev.get("kind") and err_streak < 2 else "UNKNOWN"
 
-            convs[key] = {
+            prompt_head = str(r.get("promptHead") or (prev.get("promptHead") if prev.get("respId") == resp_id else "") or "")[:200]
+            # Preserve prior history across respId changes by archiving the previous turn before updating!
+            base_history = archive_turn_into_history(prev)
+            cur_record: dict[str, Any] = {
                 "name": r["name"],
                 "acct": r["acct"],
                 "convId": r["convId"],
                 "project": proj,
                 "respId": resp_id,
+                "promptHead": prompt_head,
                 "candState": cand_state,
                 "stepCount": step_count,
                 "lastStep": last_step,
                 "steps": steps,
+                "respTail": resp_tail[:500],
                 "respFull": resp_full[-10000:],
+                "zipNames": list(r.get("zipNames") or [])[:6],
+                "tsSec": r.get("tsSec"),
                 "lastChangeTs": last_change_ts,
                 "firstSeenTs": first_seen_ts,
                 "lastPollTs": now,
                 "errStreak": err_streak,
                 "kind": kind,
             }
+            cur_turn_entry = make_turn_history_entry(cur_record)
+            merged_history = merge_worker_history(base_history, [cur_turn_entry] if cur_turn_entry else [])
+            cur_record["history"] = merged_history
+            convs[key] = cur_record
             item = dict(r)
             item.update({
                 "project": proj,
                 "respId": resp_id,
+                "promptHead": prompt_head,
                 "candState": cand_state,
                 "stepCount": step_count,
                 "lastStep": last_step,
@@ -259,6 +275,7 @@ def classify_and_update_state(
                 "isAcked": is_acked,
                 "silentSecs": silent_secs,
                 "ageSecs": age_secs,
+                "history": merged_history,
             })
             enriched.append(item)
         save_state(st)
@@ -276,13 +293,21 @@ def _append_event(events_jsonl: str, payload: dict[str, Any]) -> None:
         ef.write(json.dumps(payload) + "\n")
 
 
-def _mark_worker_live(enriched: list[dict[str, Any]], name: str, req_id: str | None, step_text: str) -> None:
+def _mark_worker_live(
+    enriched: list[dict[str, Any]],
+    name: str,
+    req_id: str | None,
+    step_text: str,
+    history_event: dict[str, Any] | None = None,
+) -> None:
     for r in enriched:
         if r["name"] == name:
             r["kind"] = "LIVE"
             if req_id:
                 r["respId"] = req_id
             r["lastStep"] = step_text
+            if isinstance(history_event, dict):
+                r["history"] = merge_worker_history(r.get("history"), [history_event])
 
 
 def _handle_vm_health_and_janitors(
@@ -326,6 +351,19 @@ def _handle_vm_health_and_janitors(
             if min_age_s < 1200:
                 hold_s = max(60, 1200 - min_age_s)
                 acct_backoff_until[acct] = now_ts + hold_s
+                for pw in pworkers:
+                    if pw.get("convId"):
+                        ev = record_conv_action(
+                            acct,
+                            str(pw["convId"]),
+                            "pid_recycle_hold",
+                            f"PID limit (Errno 11) on u/{acct} — holding silent {hold_s}s for container recycle",
+                            actor="watcher",
+                            name=str(pw.get("name") or ""),
+                            project=pw.get("project"),
+                            broadcast=False,
+                        )
+                        pw["history"] = merge_worker_history(pw.get("history"), [ev])
                 print(
                     f"BACKEND_PID_RECYCLE_HOLD project={project or '*'} cycle={cycle} acct=u{acct} hold_s={hold_s} min_age_s={min_age_s}",
                     file=sys.stderr,
@@ -361,12 +399,27 @@ def _handle_vm_health_and_janitors(
             print(f"BACKEND_AUTO_JANITOR project={project or '*'} cycle={cycle} acct=u{acct} worker={jw['name']}", file=sys.stderr, flush=True)
 
     if janitor_jobs and auto_resume:
-        jres = backend_prompt_batch(janitor_jobs, stagger_s=1.5, model=model, effort=effort, project=project)
+        jres = backend_prompt_batch(
+            janitor_jobs,
+            stagger_s=1.5,
+            model=model,
+            effort=effort,
+            project=project,
+            actor="watcher",
+            action_label="janitor",
+            action_summary="Dispatched allowlist shared-VM disk/PID janitor",
+        )
         for jr in jres:
             ja = int(jr.get("acct", -1))
             if jr.get("ok"):
                 janitor_last_ts[ja] = time.time()
-                _mark_worker_live(enriched, jr["name"], (jr.get("send") or {}).get("reqId"), "Running allowlist disk janitor…")
+                _mark_worker_live(
+                    enriched,
+                    jr["name"],
+                    (jr.get("send") or {}).get("reqId"),
+                    "Running allowlist disk janitor…",
+                    jr.get("historyEvent"),
+                )
             elif "1095" in str((jr.get("send") or {}).get("errSnippet") or ""):
                 acct_backoff_until[ja] = time.time() + 45.0
         print(f"BACKEND_AUTO_JANITOR_DONE project={project or '*'} cycle={cycle} count={len(jres)} results={json.dumps(jres)}", file=sys.stderr, flush=True)
@@ -516,10 +569,22 @@ def cmd_watch(args: argparse.Namespace) -> None:
         auto_approved_log: list[dict[str, Any]] = []
         if approvals and (auto_approve or auto_resume):
             picked_ap = approvals[:48]
-            auto_approved_log = backend_approve_batch(picked_ap, stagger_s=0.6, model=args.model, effort=args.effort)
+            auto_approved_log = backend_approve_batch(
+                picked_ap,
+                stagger_s=0.6,
+                model=args.model,
+                effort=args.effort,
+                actor="watcher",
+            )
             for ap in auto_approved_log:
                 if ap.get("ok"):
-                    _mark_worker_live(enriched, ap["name"], (ap.get("send") or {}).get("reqId"), "Approved — running…")
+                    _mark_worker_live(
+                        enriched,
+                        ap["name"],
+                        (ap.get("send") or {}).get("reqId"),
+                        "Approved — running…",
+                        ap.get("historyEvent"),
+                    )
                 elif "1095" in str((ap.get("send") or {}).get("errSnippet") or ""):
                     acct_backoff_until[int(ap.get("acct", -1))] = time.time() + 30.0
             print(f"BACKEND_AUTO_APPROVED project={project or '*'} cycle={cycle} count={len(auto_approved_log)} pending={len(approvals)-len(picked_ap)} results={json.dumps(auto_approved_log)}", file=sys.stderr, flush=True)
@@ -558,7 +623,18 @@ def cmd_watch(args: argparse.Namespace) -> None:
             backed_off = sum(1 for r in resumes if now_ts < acct_backoff_until.get(int(r["acct"]), 0.0))
             pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs) - backed_off)
             auto_resumed_log = (
-                backend_prompt_batch(jobs_rs, stagger_s=0.35, model=args.model, effort=args.effort, project=project, skip_pre_scan=True, verify_delay_ms=1000)
+                backend_prompt_batch(
+                    jobs_rs,
+                    stagger_s=0.35,
+                    model=args.model,
+                    effort=args.effort,
+                    project=project,
+                    skip_pre_scan=True,
+                    verify_delay_ms=1000,
+                    actor="watcher",
+                    action_label="auto_resume",
+                    action_summary="Auto-resumed paused/stopped worker turn",
+                )
                 if jobs_rs
                 else []
             )
@@ -567,7 +643,13 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 ra = int(rs.get("acct", -1))
                 if rs.get("ok"):
                     acct_1095_streak[ra] = 0
-                    _mark_worker_live(enriched, rs["name"], (rs.get("send") or {}).get("reqId"), "Resumed — running…")
+                    _mark_worker_live(
+                        enriched,
+                        rs["name"],
+                        (rs.get("send") or {}).get("reqId"),
+                        "Resumed — running…",
+                        rs.get("historyEvent"),
+                    )
                 elif not rs.get("skipped_1095") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
                     hit_1095_accts.add(ra)
             for ra in hit_1095_accts:
@@ -610,8 +692,17 @@ def cmd_watch(args: argparse.Namespace) -> None:
                         if len(batch_z) >= 6:
                             break
                 for z in batch_z:
-                    ares = backend_abort(z, resp_id=z.get("respId"), verify=False)
+                    ares = backend_abort(
+                        z,
+                        resp_id=z.get("respId"),
+                        verify=False,
+                        actor="watcher",
+                        action="zombie_abort",
+                        reason=f"Aborted stalled zombie turn (silent {int(z.get('silentSecs') or 0) // 60}m, step {z.get('stepCount', 0)})",
+                    )
                     aborted_z_log.append({"name": z["name"], "acct": z["acct"], "convId": z["convId"], "abort": ares})
+                    if ares.get("historyEvent"):
+                        z["history"] = merge_worker_history(z.get("history"), [ares["historyEvent"]])
                     time.sleep(0.25)
                 if auto_resume and batch_z:
                     ok_z = [z for z, a in zip(batch_z, aborted_z_log) if a["abort"].get("ok")]
@@ -626,10 +717,19 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             project=project,
                             skip_pre_scan=True,
                             verify_delay_ms=1000,
+                            actor="watcher",
+                            action_label="zombie_resume",
+                            action_summary="Restarted worker after zombie abort",
                         )
                         for rz in resumed_z_log:
                             if rz.get("ok"):
-                                _mark_worker_live(enriched, rz["name"], (rz.get("send") or {}).get("reqId"), "Recovered from zombie — running…")
+                                _mark_worker_live(
+                                    enriched,
+                                    rz["name"],
+                                    (rz.get("send") or {}).get("reqId"),
+                                    "Recovered from zombie — running…",
+                                    rz.get("historyEvent"),
+                                )
                         print(f"BACKEND_ZOMBIE_RESUMED project={project or '*'} cycle={cycle} count={len(resumed_z_log)} pending={len(eligible_z)-len(batch_z)} results={json.dumps(resumed_z_log)}", file=sys.stderr, flush=True)
                         if any(x.get("blocked") for x in resumed_z_log):
                             ev = {"event": "hub_blocked_requires_user", "project": project, "cycle": cycle, "phase": "zombie_resume", "resumed": resumed_z_log}

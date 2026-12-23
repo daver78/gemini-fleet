@@ -424,6 +424,89 @@ class ConfigAndStateTests(unittest.TestCase):
             self.assertEqual(res2.get("blocked"), "sorry_page")
             mock_pin2.assert_not_called()
 
+    def test_worker_history_persists_across_resumes_and_records_actions(self) -> None:
+        from gemini_fleet.backend import state as gf_state
+        from gemini_fleet.backend import watcher as gf_watch
+
+        # CLI parser accepts log-action
+        b = build_backend_parser()
+        args_la = b.parse_args(["log-action", "u8_2", "manual_resume", "Clicked continue", "--actor", "user"])
+        self.assertEqual(args_la.cmd, "log-action")
+        self.assertEqual(args_la.action, "manual_resume")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            state_f = tdp / "state.json"
+            sess_f = tdp / "sessions.json"
+            lock_f = tdp / "state.lock"
+            with mock.patch.object(gf_state, "STATE_FILE", state_f), \
+                 mock.patch.object(gf_state, "SESSIONS_FILE", sess_f), \
+                 mock.patch.object(gf_state, "broadcast_panel_sync") as mock_bc, \
+                 mock.patch.object(gf_watch, "state_lock", side_effect=lambda: gf_state.state_lock()), \
+                 mock.patch("gemini_fleet.config.STATE_LOCK_FILE", lock_f):
+                gf_state.save_sessions_raw([{"name": "u8_2", "acct": 8, "convId": "ae1f", "project": "zed"}])
+                # Turn 1 finishes needing resume
+                gf_watch.classify_and_update_state([{
+                    "name": "u8_2",
+                    "acct": 8,
+                    "convId": "ae1f",
+                    "project": "zed",
+                    "respId": "r_turn1",
+                    "promptHead": "# Project: zed\nSeal src/db",
+                    "candState": [2],
+                    "stepCount": 2,
+                    "lastStep": "Paused after VM reset",
+                    "steps": [{"idx": 1, "title": "Clone repo"}, {"idx": 2, "title": "Paused after VM reset"}],
+                    "respLen": 45,
+                    "respTail": "Reply continue to resume work.",
+                    "respFull": "Reply continue to resume work.",
+                    "dlUrls": [],
+                    "zipNames": [],
+                    "tsSec": 1000,
+                }])
+                # Record a manual resume action
+                ev = gf_state.record_conv_action(
+                    8,
+                    "ae1f",
+                    "manual_resume",
+                    "Manually clicked Continue after VM pause",
+                    actor="user",
+                    name="u8_2",
+                    project="zed",
+                )
+                self.assertEqual(ev["action"], "manual_resume")
+                mock_bc.assert_called()
+
+                # Turn 2 starts with a BRAND NEW respId — Turn 1 steps & manual action MUST remain in history!
+                enriched2 = gf_watch.classify_and_update_state([{
+                    "name": "u8_2",
+                    "acct": 8,
+                    "convId": "ae1f",
+                    "project": "zed",
+                    "respId": "r_turn2",
+                    "promptHead": "Resume — Continue right from your persisted workspace",
+                    "candState": [1],
+                    "stepCount": 1,
+                    "lastStep": "Resuming src/db tests",
+                    "steps": [{"idx": 1, "title": "Resuming src/db tests"}],
+                    "respLen": 0,
+                    "respTail": "",
+                    "respFull": "",
+                    "dlUrls": [],
+                    "zipNames": [],
+                    "tsSec": 1100,
+                }])
+                hist = enriched2[0]["history"]
+                turns = [h for h in hist if h["type"] == "turn"]
+                acts = [h for h in hist if h["type"] == "action"]
+                self.assertEqual([t["respId"] for t in turns], ["r_turn1", "r_turn2"])
+                self.assertEqual(len(turns[0]["steps"]), 2)
+                self.assertEqual(turns[0]["steps"][0]["title"], "Clone repo")
+                self.assertEqual(len(turns[1]["steps"]), 1)
+                self.assertEqual(len(acts), 1)
+                self.assertEqual(acts[0]["action"], "manual_resume")
+                self.assertEqual(acts[0]["actor"], "user")
+
 
 if __name__ == "__main__":
     unittest.main()

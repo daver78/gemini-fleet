@@ -308,6 +308,7 @@
                     state.drawerKey = key;
                     renderModals();
                     pollAllSessions(key).catch(() => {});
+                    fetchSessionFullHistory(key).catch(() => {});
                   },
                 })
               : null

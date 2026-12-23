@@ -48,11 +48,24 @@
       const m = ev?.data;
       if (!m || typeof m !== 'object' || state.destroyed) return;
       if (m.type === 'ACK') {
+        if (m.historyEvent && m.convId) {
+          const ackKey = `${Number(m.acct)}:${String(m.convId).replace(/^c_/, '')}`;
+          const ackS = state.sessions[ackKey];
+          if (ackS) ackS.history = mergeWorkerHistory(ackS.history, [m.historyEvent]);
+        }
         if (applyAckEntry(m.acct, m.convId, m.respId)) {
           addLog('ok', `Downloaded & marked idle: ${m.name || `u${m.acct}:${String(m.convId).slice(0, 6)}`}.`);
         }
         persistState();
         renderAll();
+      } else if (m.type === 'WORKER_ACTION' && m.event && m.convId) {
+        const actKey = `${Number(m.acct)}:${String(m.convId).replace(/^c_/, '')}`;
+        const actS = state.sessions[actKey];
+        if (actS) {
+          actS.history = mergeWorkerHistory(archiveCurrentTurn(actS), [m.event]);
+          persistState();
+          if (state.drawerKey === actKey) renderModals();
+        }
       } else if (m.type === 'SYNC_ACKED' && m.acked && typeof m.acked === 'object') {
         let changed = 0;
         for (const [k, info] of Object.entries(m.acked)) {
@@ -85,6 +98,7 @@
             kind: 'WORKING',
             candState: [1],
             respId: m.respId ? String(m.respId) : null,
+            promptHead: m.promptHead ? String(m.promptHead).slice(0, 200) : '',
             stepCount: 0,
             lastStep: 'Starting turn…',
             steps: [],
@@ -98,6 +112,7 @@
             lastPollTs: nowTs,
             ackedRespId: null,
             draining: false,
+            history: m.historyEvent ? [m.historyEvent] : [],
           };
           state.sessions[key] = s;
           const accObj = state.accounts[acct];
@@ -106,12 +121,29 @@
           }
         }
         if (s) {
+          // Archive prior turn BEFORE starting the new turn so resume/continue NEVER wipes Inspect history!
+          archiveCurrentTurn(s);
+          if (m.historyEvent && typeof m.historyEvent === 'object') {
+            s.history = mergeWorkerHistory(s.history, [m.historyEvent]);
+          } else {
+            recordSessionAction(s, {
+              action: 'turn_started',
+              actor: 'system',
+              summary: 'Started new turn',
+              ts: nowTs,
+            });
+          }
           s.kind = 'WORKING';
           s.candState = [1];
           if (m.project) s.project = String(m.project);
           if (m.respId) s.respId = String(m.respId);
+          if (m.promptHead) s.promptHead = String(m.promptHead).slice(0, 200);
           s.stepCount = 0;
+          s.steps = [];
+          s.respTail = '';
+          s.respFull = '';
           s.lastStep = 'Starting turn…';
+          s.firstSeenTs = nowTs;
           s.lastChangeTs = nowTs;
           s.lastPollTs = nowTs;
           persistState();
@@ -234,7 +266,10 @@
         }
 
         if (!state.sessions[key]) {
-          state.sessions[key] = {
+          const initSteps = Array.isArray(it.steps)
+            ? it.steps
+            : (it.lastStep && it.stepCount ? [{ idx: Number(it.stepCount), title: String(it.lastStep) }] : []);
+          const initSess = {
             acct,
             convId,
             name: wName,
@@ -243,9 +278,10 @@
             kind: mappedKind,
             candState: it.candState || null,
             respId: it.respId || null,
+            promptHead: String(it.promptHead || '').slice(0, 200),
             stepCount: Number(it.stepCount || 0),
             lastStep: String(it.lastStep || ''),
-            steps: Array.isArray(it.steps) ? it.steps : (it.lastStep && it.stepCount ? [{ idx: Number(it.stepCount), title: String(it.lastStep) }] : []),
+            steps: initSteps,
             respTail: String(it.respTail || ''),
             respFull: String(it.respFull || ''),
             dlUrls: Array.isArray(it.dlUrls) ? it.dlUrls : [],
@@ -256,7 +292,11 @@
             lastPollTs: Number(it.lastPollTs || nowSec),
             ackedRespId: it.ackedRespId || null,
             draining: false,
+            history: [],
           };
+          const firstTurn = convId ? makeTurnHistoryEntry(initSess) : null;
+          initSess.history = mergeWorkerHistory(Array.isArray(it.history) ? it.history : [], firstTurn ? [firstTurn] : []);
+          state.sessions[key] = initSess;
           added++;
         } else {
           const s = state.sessions[key];
@@ -269,6 +309,7 @@
             s.lastStep = '';
             s.stepCount = 0;
             s.steps = [];
+            s.history = [];
             s.respId = null;
             s.lastPollTs = nowSec;
           } else {
@@ -281,9 +322,14 @@
             const isMeaningful = Boolean(mappedKind && mappedKind !== 'UNKNOWN');
             if (isMeaningful) {
               const isAcked = s.ackedRespId && it.respId && String(it.respId) === String(s.ackedRespId);
-              s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
               const sameResp = !it.respId || (s.respId && String(it.respId) === String(s.respId));
+              // Archive outgoing turn BEFORE switching respId so resume NEVER loses previous steps!
+              if (!sameResp && s.respId) {
+                archiveCurrentTurn(s);
+              }
+              s.kind = (mappedKind === 'DONE+DL' && isAcked) ? 'IDLE' : mappedKind;
               if (it.respId) s.respId = String(it.respId);
+              if (it.promptHead) s.promptHead = String(it.promptHead).slice(0, 200);
               if (it.candState !== undefined && it.candState !== null) s.candState = it.candState;
               if (typeof it.stepCount === 'number' && (it.stepCount > 0 || !sameResp)) s.stepCount = it.stepCount;
               if (typeof it.lastStep === 'string' && it.lastStep) s.lastStep = it.lastStep;
@@ -307,6 +353,13 @@
               if (Array.isArray(it.zipNames)) s.zipNames = it.zipNames;
               if (it.lastChangeTs) s.lastChangeTs = Number(it.lastChangeTs);
               s.lastPollTs = nowSec;
+              const curSnap = makeTurnHistoryEntry(s);
+              s.history = mergeWorkerHistory(
+                mergeWorkerHistory(s.history, Array.isArray(it.history) ? it.history : []),
+                curSnap ? [curSnap] : []
+              );
+            } else if (Array.isArray(it.history) && it.history.length) {
+              s.history = mergeWorkerHistory(s.history, it.history);
             }
           }
         }

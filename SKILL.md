@@ -58,7 +58,7 @@ python3 "$FLEET_DIR/fleet_resources.py" survey --resolve-colab-emails --push-pan
 | File | Role |
 | :--- | :--- |
 | `fleet_resources.py` → `gemini_fleet/resources/*` | Unified `onboard`, `survey`, `login`, `run-pi`, `run-agy`, multi-lane `dispatch`, and zero-standby `colab` farm CLI. |
-| `gemini_backend.py` → `gemini_fleet/backend/*` | 100% zero-tab multi-project Gemini Web UI controller (`scan`, `quota`, `upload`, `prompt [--attach]`, `prompt-batch`, `claim`, `release [--wipe-if-empty]`, `wipe-vm`, `list-free`, `tag-project`, `approve`, `new-worker [--attach]`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `watch --project <proj>`). |
+| `gemini_backend.py` → `gemini_fleet/backend/*` | 100% zero-tab multi-project Gemini Web UI controller (`scan`, `quota`, `upload`, `prompt [--attach]`, `prompt-batch`, `claim`, `release [--wipe-if-empty]`, `wipe-vm`, `list-free`, `tag-project`, `approve`, `new-worker [--attach]`, `audit-effort`, `download`, `abort`, `ack`, `list-convs`, `sync-panel`, `log-action`, `watch --project <proj>`). |
 | `gemini_panel.py` → `gemini_fleet/panel/controller.py` | Single-tab Fleet Control Panel injector (`inject`, `status`, `seed`, `sync-resources`, `eject`). |
 | `panel/{panel.css, src/*.js, build.py}` → `gemini_fleet_panel.js` | Modular CSP-Trusted-Types-safe (`0` `innerHTML`/`eval`) dark telemetry dashboard + deterministic bundler. |
 | `sandbox_mbx_env.sh` | Project-agnostic multi-project shared-VM Mr. Boxington (`mbx` v2.2.0) low-RAM/low-disk/inode-safe build environment. |
@@ -145,6 +145,14 @@ python3 "$FLEET_DIR/gemini_panel.py" --session gemini-pool sync-resources --refr
 
 - **100% CSP Trusted-Types safe** (zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`eval`; verified by `python3 "$FLEET_DIR/panel/build.py" --check`).
 - **Scroll-preserving updates** (never jumps to top on refresh) and **anti-`UNKNOWN` state guards**.
+- **Persistent Multi-Turn Inspect History & Action Log (MANDATORY):**
+  - The **Inspect** modal NEVER wipes a worker's prior steps/output when a worker is resumed, approved, re-prompted, or recovered from a zombie (`respId` transitions archive the outgoing turn into persistent `history[]` in both `STATE_FILE` and `localStorage`, and clicking **Inspect** / **Refresh History** also backfills up to 20 past turns directly from Gemini via `hNvQHb`).
+  - **Every automated and manual intervention is recorded chronologically in the worker's Inspect history:** watcher actions (`auto_resume`, `auto_approve`, `auto_deny_drive`, `auto_decline_handoff`, `zombie_abort`, `zombie_resume`, `janitor`, `pid_recycle_hold`, `downloaded`), CLI actions (`new_worker`, `session_started`, `manual_resume` on `prompt --continue`, `manual_prompt`, `manual_approve`, `manual_abort`, `acked`), panel actions, and operator notes.
+  - **Rule for agents/operators:** Whenever you manually resume, continue, approve, or otherwise intervene on a worker outside `gemini_backend.py` (for example, clicking **Continue** directly in Chrome), IMMEDIATELY record it in that worker's Inspect history via:
+    ```bash
+    python3 "$FLEET_DIR/gemini_backend.py" log-action <worker> manual_resume "<why you intervened>" --actor user
+    ```
+    (or use the inline **`+ Manual Resume` / `+ Log Action`** controls directly inside the Inspect modal).
 - **Layout:** Lane A Web UI Account Quota Strip (compact 5h/Wk bars + `- worker` / `+ worker` pool sizing capped at 15) → Multi-Resource Strip (`pi·API`, `pi·OAuth`, `agy·CLI`, `Colab` + clickable Setup Gaps modal) → **`LLM workers`** → visual divider → **`Computational workers`** (Colab VMs listed last, showing `(off)` at `0.00 CU/hr` when torn down).
 
 ---

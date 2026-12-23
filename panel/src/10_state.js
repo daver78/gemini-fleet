@@ -76,10 +76,180 @@
     }
   })();
 
+  const MAX_HISTORY_ITEMS = 120;
+  const MAX_HISTORY_RESP_CHARS = 3500;
+
+  function normHistorySteps(rawSteps) {
+    if (!Array.isArray(rawSteps)) return [];
+    const out = [];
+    for (let i = 0; i < rawSteps.length; i++) {
+      const st = rawSteps[i];
+      if (st && typeof st === 'object') {
+        const title = String(st.title || '').trim();
+        if (title) out.push({ idx: Number(st.idx || (i + 1)), title });
+      } else if (typeof st === 'string' && st.trim()) {
+        out.push({ idx: i + 1, title: st.trim() });
+      }
+    }
+    return out;
+  }
+
+  function makeTurnHistoryEntry(s) {
+    if (!s || typeof s !== 'object') return null;
+    const respId = s.respId ? String(s.respId) : null;
+    const steps = normHistorySteps(s.steps);
+    const stepCount = Math.max(Number(s.stepCount || 0), steps.length);
+    const lastStep = String(s.lastStep || (steps.length ? steps[steps.length - 1].title : '')).slice(0, 160);
+    const respFull = String(s.respFull || '');
+    const respTail = String(s.respTail || (respFull ? respFull.slice(-300).replace(/\s+/g, ' ').trim() : '')).slice(0, 500);
+    if (!respId && !steps.length && !respTail && !lastStep) return null;
+    const ts = Number(s.firstSeenTs || s.tsSec || s.ts || s.lastChangeTs || Math.floor(Date.now() / 1000));
+    return {
+      id: respId ? `turn:${respId}` : `turn:ts:${ts}`,
+      type: 'turn',
+      ts,
+      updatedTs: Number(s.lastChangeTs || s.lastPollTs || ts),
+      respId,
+      kind: String(s.kind || 'UNKNOWN'),
+      promptHead: String(s.promptHead || '').slice(0, 200),
+      stepCount,
+      lastStep,
+      steps,
+      respTail,
+      respFull: respFull.slice(-MAX_HISTORY_RESP_CHARS),
+      zipNames: Array.isArray(s.zipNames) ? s.zipNames.slice(0, 6).map(String) : [],
+    };
+  }
+
+  function mergeWorkerHistory(existing, incoming) {
+    const byTurn = new Map();
+    const byActId = new Map();
+    const actFp = new Map();
+
+    const ingest = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.type === 'turn') {
+          const rid = item.respId ? String(item.respId) : null;
+          const key = rid ? `turn:${rid}` : String(item.id || `turn:ts:${Number(item.ts || 0)}`);
+          const steps = normHistorySteps(item.steps);
+          const cur = byTurn.get(key);
+          if (!cur) {
+            byTurn.set(key, {
+              id: key,
+              type: 'turn',
+              ts: Number(item.ts || 0),
+              updatedTs: Number(item.updatedTs || item.ts || 0),
+              respId: rid,
+              kind: String(item.kind || 'UNKNOWN'),
+              promptHead: String(item.promptHead || '').slice(0, 200),
+              stepCount: Math.max(Number(item.stepCount || 0), steps.length),
+              lastStep: String(item.lastStep || (steps.length ? steps[steps.length - 1].title : '')).slice(0, 160),
+              steps,
+              respTail: String(item.respTail || '').slice(0, 500),
+              respFull: String(item.respFull || '').slice(-MAX_HISTORY_RESP_CHARS),
+              zipNames: Array.isArray(item.zipNames) ? item.zipNames.slice(0, 6).map(String) : [],
+            });
+          } else {
+            const incTs = Number(item.ts || 0);
+            if (incTs > 0 && (cur.ts <= 0 || incTs < cur.ts)) cur.ts = incTs;
+            const incUpd = Number(item.updatedTs || incTs);
+            if (incUpd >= cur.updatedTs) {
+              cur.updatedTs = incUpd;
+              if (item.kind && item.kind !== 'UNKNOWN') cur.kind = String(item.kind);
+            }
+            if (item.promptHead && !cur.promptHead) cur.promptHead = String(item.promptHead).slice(0, 200);
+            if (steps.length >= cur.steps.length && steps.length > 0) cur.steps = steps;
+            cur.stepCount = Math.max(Number(cur.stepCount || 0), Number(item.stepCount || 0), cur.steps.length);
+            if (item.lastStep && (incUpd >= cur.updatedTs || !cur.lastStep)) cur.lastStep = String(item.lastStep).slice(0, 160);
+            const incFull = String(item.respFull || '');
+            if (incFull.length >= (cur.respFull || '').length && incFull) cur.respFull = incFull.slice(-MAX_HISTORY_RESP_CHARS);
+            const incTail = String(item.respTail || '');
+            if (incTail && (incTail.length >= (cur.respTail || '').length || incUpd >= cur.updatedTs)) cur.respTail = incTail.slice(0, 500);
+            if (Array.isArray(item.zipNames) && item.zipNames.length) {
+              cur.zipNames = [...new Set([...(cur.zipNames || []), ...item.zipNames.map(String)])].slice(0, 6);
+            }
+          }
+        } else if (item.type === 'action') {
+          const tsI = Number(item.ts || Math.floor(Date.now() / 1000));
+          const act = String(item.action || 'action');
+          const actor = String(item.actor || 'system');
+          const summ = String(item.summary || act).slice(0, 240);
+          const eid = String(item.id || `act:${tsI}:${act}:${summ.slice(0, 24)}`);
+          const fp = `${Math.floor(tsI / 5)}|${act}|${actor}|${summ}`;
+          if (byActId.has(eid)) continue;
+          if (actFp.has(fp)) {
+            const prevEv = byActId.get(actFp.get(fp));
+            if (prevEv && item.detail && !prevEv.detail) prevEv.detail = String(item.detail).slice(0, 1200);
+            continue;
+          }
+          const ev = { id: eid, type: 'action', ts: tsI, action: act, actor, summary: summ };
+          if (item.detail) ev.detail = String(item.detail).slice(0, 1200);
+          if (item.meta && typeof item.meta === 'object') ev.meta = item.meta;
+          byActId.set(eid, ev);
+          actFp.set(fp, eid);
+        }
+      }
+    };
+
+    ingest(existing);
+    ingest(incoming);
+
+    const combined = [...byTurn.values(), ...byActId.values()];
+    combined.sort((a, b) => {
+      const dt = Number(a.ts || 0) - Number(b.ts || 0);
+      if (dt !== 0) return dt;
+      const ra = a.type === 'turn' ? 0 : 1;
+      const rb = b.type === 'turn' ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+    return combined.length > MAX_HISTORY_ITEMS ? combined.slice(-MAX_HISTORY_ITEMS) : combined;
+  }
+
+  function archiveCurrentTurn(sess) {
+    if (!sess) return [];
+    const snap = makeTurnHistoryEntry(sess);
+    sess.history = mergeWorkerHistory(sess.history, snap ? [snap] : []);
+    return sess.history;
+  }
+
+  function recordSessionAction(sess, { action, actor = 'panel', summary, detail = '', ts = null, id = null, meta = null }) {
+    if (!sess) return null;
+    archiveCurrentTurn(sess);
+    const tsI = ts ? Number(ts) : Math.floor(Date.now() / 1000);
+    const act = String(action || 'action');
+    const summ = String(summary || act).slice(0, 240);
+    const ev = {
+      id: id ? String(id) : `act:${tsI}:${act}:${Math.random().toString(36).slice(2, 8)}`,
+      type: 'action',
+      ts: tsI,
+      action: act,
+      actor: String(actor || 'panel'),
+      summary: summ,
+    };
+    if (detail) ev.detail = String(detail).slice(0, 1200);
+    if (meta && typeof meta === 'object') ev.meta = meta;
+    sess.history = mergeWorkerHistory(sess.history, [ev]);
+    return ev;
+  }
+
   function persistState() {
     try {
       const slimSessions = {};
       for (const [k, s] of Object.entries(state.sessions)) {
+        const slimHistory = Array.isArray(s.history)
+          ? s.history.slice(-MAX_HISTORY_ITEMS).map((h) =>
+              h && h.type === 'turn'
+                ? {
+                    ...h,
+                    respFull: String(h.respFull || '').slice(-2000),
+                    steps: Array.isArray(h.steps) ? h.steps : [],
+                  }
+                : h
+            )
+          : [];
         slimSessions[k] = {
           acct: s.acct,
           convId: s.convId || null,
@@ -89,6 +259,7 @@
           kind: s.kind,
           candState: s.candState,
           respId: s.respId,
+          promptHead: String(s.promptHead || '').slice(0, 200),
           stepCount: s.stepCount,
           lastStep: s.lastStep,
           steps: Array.isArray(s.steps) ? s.steps : [],
@@ -101,6 +272,7 @@
           lastPollTs: s.lastPollTs,
           ackedRespId: s.ackedRespId,
           draining: !!s.draining,
+          history: slimHistory,
         };
       }
       localStorage.setItem(

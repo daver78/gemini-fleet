@@ -282,14 +282,69 @@ html, body {
   border: 1px solid #334155;
   border-radius: 10px;
   padding: 16px 18px;
-  max-width: 680px;
+  max-width: 780px;
   width: 100%;
-  max-height: 85vh;
+  max-height: 88vh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
   box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+}
+.zf-hist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.zf-hist-item {
+  background: #0b0f17;
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zf-hist-item.turn { border-left: 3px solid #3b82f6; }
+.zf-hist-item.turn.current { border-left: 3px solid #22c55e; }
+.zf-hist-item.action { border-left: 3px solid #f59e0b; background: #121622; }
+.zf-hist-item.action.act-approve { border-left-color: #10b981; }
+.zf-hist-item.action.act-resume { border-left-color: #facc15; }
+.zf-hist-item.action.act-danger { border-left-color: #ef4444; }
+.zf-hist-item.action.act-manual { border-left-color: #a78bfa; }
+.zf-hist-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.zf-hist-title { font-weight: 700; color: #e2e8f0; }
+.zf-hist-ts { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #64748b; }
+.zf-hist-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  background: #1e293b;
+  color: #cbd5e1;
+  border: 1px solid #334155;
+}
+.zf-hist-tag.act-resume { background: #422006; color: #fde047; border-color: #a16207; }
+.zf-hist-tag.act-approve { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+.zf-hist-tag.act-danger { background: #450a0a; color: #fca5a5; border-color: #b91c1c; }
+.zf-hist-tag.act-manual { background: #2e1065; color: #d8b4fe; border-color: #7c3aed; }
+.zf-hist-sub { font-size: 10.5px; color: #94a3b8; word-break: break-word; }
+.zf-hist-note-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
 }
 .zf-modal.captcha { border-color: #ef4444; box-shadow: 0 0 30px rgba(239,68,68,0.35); }
 .zf-pre {

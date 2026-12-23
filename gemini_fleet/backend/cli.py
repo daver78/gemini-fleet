@@ -42,6 +42,7 @@ from .state import (
     list_free_slots,
     load_tracked_conversations,
     mark_acked,
+    record_conv_action,
     resolve_target,
     sync_from_panel,
     tag_project_sessions,
@@ -201,6 +202,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_qs.add_argument("--drain-one", action="store_true", help="Launch at most one queued session now if the random 60-120s timer has elapsed.")
 
     sub.add_parser("sync-panel", help="Sync newly provisioned workers from Fleet Panel localStorage into sessions JSON.")
+
+    sp_la = sub.add_parser("log-action", help="Record a manual or operator action into a worker's persistent Inspect history.")
+    sp_la.add_argument("target", help="Worker name, convId, URL, or <acct>:<convId>")
+    sp_la.add_argument("action", help="Short action tag (e.g. manual_resume, manual_continue, manual_approve, note)")
+    sp_la.add_argument("summary", help="Concise human-readable description of the action taken")
+    sp_la.add_argument("--actor", default="user", help="Who took the action (default: user)")
+    sp_la.add_argument("--detail", default="", help="Optional extended details")
     return p
 
 
@@ -316,7 +324,15 @@ def main(argv: list[str] | None = None) -> int:
         tgt = resolve_target(args.target)
         text = _read_cli_prompt(args.text, args.prompt_file, args.use_continue)
         print(json.dumps(backend_prompt_batch(
-            [(tgt, text, args.model, args.effort, args.attachments)], return_home=not args.no_return_home, model=args.model, effort=args.effort, project=eff_project, force=args.force,
+            [(tgt, text, args.model, args.effort, args.attachments)],
+            return_home=not args.no_return_home,
+            model=args.model,
+            effort=args.effort,
+            project=eff_project,
+            force=args.force,
+            actor="cli",
+            action_label="manual_resume" if args.use_continue else None,
+            action_summary="Manually resumed / continued worker via CLI" if args.use_continue else None,
         ), indent=2))
         return 0
     if args.cmd == "prompt-batch":
@@ -378,5 +394,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "sync-panel":
         print(json.dumps(sync_from_panel(), indent=2))
+        return 0
+    if args.cmd == "log-action":
+        tgt = resolve_target(args.target)
+        if not tgt.get("convId"):
+            raise SystemExit(f"Target {args.target} has no active convId")
+        ev = record_conv_action(
+            int(tgt["acct"]),
+            str(tgt["convId"]),
+            args.action,
+            args.summary,
+            actor=args.actor,
+            detail=args.detail,
+            name=str(tgt.get("name") or ""),
+            project=tgt.get("project"),
+            broadcast=True,
+        )
+        print(json.dumps({"ok": True, "target": tgt["name"], "convId": tgt["convId"], "event": ev}, indent=2))
         return 0
     return 2

@@ -312,6 +312,16 @@
               }
               addLog(res.ok ? 'ok' : 'warn', `Auto-declined "Hand off tasks to Gemini" ("${declineQuery}") on ${act.name} (u/${acct}).`);
               if (res.ok) {
+                const sObj = state.sessions[`${acct}:${act.convId}`];
+                if (sObj) {
+                  recordSessionAction(sObj, {
+                    action: 'auto_decline_handoff',
+                    actor: 'panel',
+                    summary: `Auto-declined "Hand off tasks to Gemini" ("${declineQuery}")`,
+                    detail: cardTxt.slice(0, 300),
+                  });
+                  persistState();
+                }
                 await sleep(2000);
                 await pollAllSessions(`${acct}:${act.convId}`);
               }
@@ -334,6 +344,16 @@
               }
               addLog(res.ok ? 'warn' : 'err', `Auto-denied Google Drive/Apps connector ("${denyQuery}") on ${act.name} (u/${acct}).`);
               if (res.ok) {
+                const sObj = state.sessions[`${acct}:${act.convId}`];
+                if (sObj) {
+                  recordSessionAction(sObj, {
+                    action: 'auto_deny_drive',
+                    actor: 'panel',
+                    summary: `Auto-denied Google Drive/Apps connector ("${denyQuery}")`,
+                    detail: cardTxt.slice(0, 300),
+                  });
+                  persistState();
+                }
                 await sleep(2000);
                 await pollAllSessions(`${acct}:${act.convId}`);
               }
@@ -349,6 +369,16 @@
               }
               if (res.ok) {
                 addLog('ok', `API-approved "${actionQuery}" on ${act.name} (u/${acct}) @ 4 Neon High.`);
+                const sObj = state.sessions[`${acct}:${act.convId}`];
+                if (sObj) {
+                  recordSessionAction(sObj, {
+                    action: 'auto_approve',
+                    actor: 'panel',
+                    summary: `Auto-approved confirmation ("${actionQuery}")`,
+                    detail: cardTxt.slice(0, 300),
+                  });
+                  persistState();
+                }
                 await sleep(2000);
                 await pollAllSessions(`${acct}:${act.convId}`);
               } else {

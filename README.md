@@ -177,6 +177,7 @@ Replaces Gemini Web's heavy Angular UI inside one `https://gemini.google.com/u/0
 - **Multi-Resource Strip:** Live cards for `pi · Gemini API Keys`, `pi · 3P Ultra OAuth`, `agy CLI`, and `Colab · High-Mem Compute`, plus a clickable **Setup Gaps** modal with 1-click copy login commands.
 - **Split Worker Views:** **`LLM workers`** (Web UI + `pi·API` + `pi·OAuth` + `agy·CLI`) separated by a clean divider above **`Computational workers`** (Colab VMs, listed last, showing `(off)` at `0.00 CU/hr` when torn down).
 - **Zero-flicker & zero-scroll-jump:** Preserves scroll position on every update, protects against transient `WORKING -> UNKNOWN` wipes, syncs instantaneously over `BroadcastChannel`, and halts fail-closed on any CAPTCHA / `/sorry` redirect for human resolution.
+- **Persistent Multi-Turn Inspect History & Action Audit Trail:** Never loses prior turn steps or outputs after a resume/continue/approval/zombie recovery — archives every turn in `STATE_FILE` + `localStorage`, auto-backfills up to 20 past turns via `hNvQHb` on Inspect, and interleaves every automated and manual intervention (`auto_resume`, `manual_resume`, `auto_approve`, `auto_deny_drive`, `auto_decline_handoff`, `zombie_abort`, `zombie_resume`, `janitor`, `downloaded`, `acked`, plus `gemini_backend.py log-action <worker> ...` and inline `+ Manual Resume` / `+ Log Action` buttons).
 
 Rebuild and verify the panel bundle after editing `panel/panel.css` or `panel/src/*.js`:
 
