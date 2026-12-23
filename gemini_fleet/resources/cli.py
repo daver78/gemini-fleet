@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
             panel_py = REPO_ROOT / "gemini_panel.py"
             if panel_py.is_file():
                 subprocess.run(
-                    [sys.executable, str(panel_py), "sync-resources"],
+                    [sys.executable, str(panel_py), "sync-resources", "--refresh"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,

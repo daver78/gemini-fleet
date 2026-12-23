@@ -426,6 +426,35 @@ def reap_idle_colab_vms(
                     live_fp.append([prof_name, sname, False])
                     continue
 
+            # Re-check live busy state right before stopping to prevent TOCTOU races
+            # when `colab exec` starts while `reap_idle_colab_vms` is iterating profiles.
+            if not force_stop:
+                fresh_w = load_active_workers().get(wid) or {}
+                fresh_a = load_colab_activity().get(f"{prof_name}:{sname}") or {}
+                fresh_procs = scan_live_cli_processes()
+                fresh_det = bool(fresh_a.get("detached") or fresh_w.get("detached"))
+                if (
+                    (wid in fresh_procs)
+                    or (
+                        not fresh_det
+                        and fresh_w.get("kind") == "WORKING"
+                        and pid_alive(fresh_w.get("pid") if isinstance(fresh_w.get("pid"), int) else None)
+                    )
+                    or (
+                        not fresh_det
+                        and bool(fresh_a.get("busy"))
+                        and pid_alive(fresh_a.get("pid") if isinstance(fresh_a.get("pid"), int) else None)
+                    )
+                    or (
+                        fresh_det
+                        and (bool(fresh_a.get("busy")) or fresh_w.get("kind") == "WORKING")
+                        and isinstance(fresh_a.get("lastActiveTs"), (int, float))
+                        and (time.time() - float(fresh_a["lastActiveTs"])) < detached_window_s
+                    )
+                ):
+                    live_fp.append([prof_name, sname, True])
+                    continue
+
             r = subprocess.run(
                 colab_base_cmd(pdir) + ["stop", "-s", sname],
                 env=cenv,
