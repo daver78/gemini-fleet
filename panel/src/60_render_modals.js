@@ -122,7 +122,6 @@
         }
       }
       const totalStepCount = Math.max(reportedCount, displaySteps.length);
-      const stepsText = displaySteps.map((st) => `${st.idx}. ${st.title}`).join('\n') || '(no thinking steps recorded)';
 
       // Merge current turn live state into the worker's chronological history without mutating order
       const curTurnSnap = makeTurnHistoryEntry({
@@ -184,6 +183,7 @@
         const tCount = Math.max(Number(item.stepCount || 0), tSteps.length);
         const tStepsStr = tSteps.map((st) => `${st.idx}. ${st.title}`).join('\n');
         const tOut = String(item.respFull || item.respTail || '').trim();
+        const turnKey = String(item.respId || `turn_${turnNum}`);
         return el(
           'div',
           { className: `zf-hist-item turn${isCurrent ? ' current' : ''}` },
@@ -208,22 +208,24 @@
             ? el('div', { className: 'zf-hist-sub', text: `Prompt: ${item.promptHead.replace(/\s+/g, ' ').trim()}` })
             : null,
           tStepsStr
-            ? el('pre', { className: 'zf-pre', style: { maxHeight: '150px' }, text: tStepsStr })
+            ? el('pre', { className: 'zf-pre', 'data-scroll-key': `${turnKey}:steps`, style: { maxHeight: '220px' }, text: tStepsStr })
             : null,
           tOut
-            ? el('pre', { className: 'zf-pre', style: { maxHeight: '110px', color: '#94a3b8' }, text: tOut })
+            ? el('pre', { className: 'zf-pre', 'data-scroll-key': `${turnKey}:out`, style: { maxHeight: '150px', color: '#94a3b8' }, text: tOut })
             : null
         );
       });
 
       const noteInput = el('input', {
         className: 'zf-input',
+        'data-note-input': '1',
         placeholder: 'Log manual action (e.g. Manually clicked Continue after VM pause)…',
         style: { flex: '1', minWidth: '220px' },
       });
 
       const addManualAction = (actTag, defaultSummary) => {
         const txt = String(noteInput.value || '').trim() || defaultSummary;
+        noteInput.value = '';
         recordSessionAction(s, {
           action: actTag,
           actor: 'user',
@@ -239,10 +241,10 @@
         { className: 'zf-overlay', onClick: (e) => { if (e.target === overlay) { state.drawerKey = null; renderModals(); } } },
         el(
           'div',
-          { className: 'zf-modal' },
+          { className: 'zf-modal inspect' },
           el(
             'div',
-            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexShrink: '0' } },
             el('div', { style: { fontSize: '14px', fontWeight: 700 }, text: `${s.name} · u/${s.acct} · ${s.convId}` }),
             el(
               'div',
@@ -264,17 +266,17 @@
             )
           ),
           el('div', {
-            style: { fontSize: '11.5px', color: '#94a3b8' },
+            style: { fontSize: '11.5px', color: '#94a3b8', flexShrink: '0' },
             text: `Project: ${s.project || 'unnamed'} · State: ${s.kind}${s.draining ? ' (DRAINING)' : ''} · Turns: ${turnItems.length} · Total Steps: ${cumulativeSteps} · Actions: ${actionItems.length} · respId: ${s.respId || '—'} · zips: ${(s.zipNames || []).join(', ') || 'none'}`,
           }),
-          el('div', { className: 'zf-section-title', text: `Current Turn Status Updates (${totalStepCount})` }),
-          el('pre', { className: 'zf-pre', style: { maxHeight: '160px' }, text: stepsText }),
-          el('div', { className: 'zf-section-title', text: 'Current Turn Output' }),
-          el('pre', { className: 'zf-pre', style: { maxHeight: '120px' }, text: s.respFull || s.respTail || '(empty)' }),
           el('div', {
             className: 'zf-section-title',
+            style: { flexShrink: '0' },
             text: `Worker History & Action Log (${turnItems.length} turn${turnItems.length === 1 ? '' : 's'} · ${actionItems.length} action${actionItems.length === 1 ? '' : 's'})`,
           }),
+          historyNodes.length
+            ? el('div', { className: 'zf-hist-list' }, ...historyNodes)
+            : el('div', { className: 'zf-hist-list' }, el('div', { className: 'zf-hist-sub', text: '(no history recorded yet)' })),
           el(
             'div',
             { className: 'zf-hist-note-row' },
@@ -289,10 +291,7 @@
               text: '+ Log Action',
               onClick: () => addManualAction('manual_action', 'Manual operator intervention'),
             })
-          ),
-          historyNodes.length
-            ? el('div', { className: 'zf-hist-list' }, ...historyNodes)
-            : el('div', { className: 'zf-hist-sub', text: '(no history recorded yet)' })
+          )
         )
       );
       modalLayerEl.appendChild(overlay);

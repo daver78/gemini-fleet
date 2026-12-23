@@ -99,12 +99,35 @@
   let _savedScroll = null;
   function preserveScroll(fn) {
     if (_scrollDepth === 0) {
+      const modal = modalLayerEl.querySelector('.zf-modal');
       const mb = modalLayerEl.querySelector('.zf-modal-body');
+      const hl = modalLayerEl.querySelector('.zf-hist-list');
+      const preMap = {};
+      for (const pre of modalLayerEl.querySelectorAll('.zf-pre[data-scroll-key]')) {
+        preMap[pre.getAttribute('data-scroll-key')] = {
+          top: pre.scrollTop,
+          left: pre.scrollLeft,
+        };
+      }
+      const noteEl = modalLayerEl.querySelector('input[data-note-input="1"]');
+      const noteDraft = noteEl
+        ? {
+            value: noteEl.value,
+            focused: document.activeElement === noteEl,
+            selStart: noteEl.selectionStart,
+            selEnd: noteEl.selectionEnd,
+          }
+        : null;
       _savedScroll = {
         mainTop: mainEl.scrollTop,
         mainLeft: mainEl.scrollLeft,
         logTop: logPanelEl.scrollTop,
+        modalScrollTop: modal ? modal.scrollTop : 0,
         modalTop: mb ? mb.scrollTop : 0,
+        histTop: hl ? hl.scrollTop : 0,
+        histLeft: hl ? hl.scrollLeft : 0,
+        preMap,
+        noteDraft,
         winX: window.scrollX || 0,
         winY: window.scrollY || 0,
       };
@@ -120,8 +143,36 @@
         if (mainEl.scrollTop !== s.mainTop) mainEl.scrollTop = s.mainTop;
         if (mainEl.scrollLeft !== s.mainLeft) mainEl.scrollLeft = s.mainLeft;
         if (logPanelEl.scrollTop !== s.logTop) logPanelEl.scrollTop = s.logTop;
+        const modalAfter = modalLayerEl.querySelector('.zf-modal');
+        if (modalAfter && modalAfter.scrollTop !== s.modalScrollTop) modalAfter.scrollTop = s.modalScrollTop;
         const mbAfter = modalLayerEl.querySelector('.zf-modal-body');
         if (mbAfter && mbAfter.scrollTop !== s.modalTop) mbAfter.scrollTop = s.modalTop;
+        const hlAfter = modalLayerEl.querySelector('.zf-hist-list');
+        if (hlAfter) {
+          hlAfter.scrollTop = s.histTop;
+          hlAfter.scrollLeft = s.histLeft;
+        }
+        for (const pre of modalLayerEl.querySelectorAll('.zf-pre[data-scroll-key]')) {
+          const rec = s.preMap[pre.getAttribute('data-scroll-key')];
+          if (rec) {
+            pre.scrollTop = rec.top;
+            pre.scrollLeft = rec.left;
+          }
+        }
+        if (s.noteDraft) {
+          const noteAfter = modalLayerEl.querySelector('input[data-note-input="1"]');
+          if (noteAfter) {
+            if (noteAfter.value !== s.noteDraft.value) noteAfter.value = s.noteDraft.value;
+            if (s.noteDraft.focused) {
+              try {
+                noteAfter.focus({ preventScroll: true });
+                if (typeof s.noteDraft.selStart === 'number' && typeof s.noteDraft.selEnd === 'number') {
+                  noteAfter.setSelectionRange(s.noteDraft.selStart, s.noteDraft.selEnd);
+                }
+              } catch (_) {}
+            }
+          }
+        }
         if ((window.scrollX || 0) !== s.winX || (window.scrollY || 0) !== s.winY) {
           try { window.scrollTo(s.winX, s.winY); } catch (_) {}
         }
